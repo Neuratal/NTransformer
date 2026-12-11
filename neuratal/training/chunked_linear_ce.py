@@ -17,8 +17,12 @@ Mathematically identical to full-batch cross_entropy except reduction order
 
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 import torch.nn.functional as F
+
+from neuratal.kernels.fused_linear_ce import triton_chunked_linear_cross_entropy
 
 _IGNORE_INDEX = -100
 
@@ -95,10 +99,67 @@ class ChunkedLinearCEFunction(torch.autograd.Function):
         )
 
 
-def chunked_linear_cross_entropy(hidden, targets, out_proj_weight, emb_weight,
-                                 chunk_size: int = 256, ignore_index: int = _IGNORE_INDEX):
+def chunked_linear_cross_entropy(
+    hidden,
+    targets,
+    out_proj_weight,
+    emb_weight,
+    chunk_size: Optional[int] = None,
+    ignore_index: int = _IGNORE_INDEX,
+    *,
+    z_loss_coef: float = 0.0,
+    softcap: Optional[float] = None,
+):
     """Returns (sum_loss, n_tokens). Divide by n_tokens externally for mean."""
+    if chunk_size is None:
+        chunk_size = 256
     chunk_size = int(chunk_size)
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
-    return ChunkedLinearCEFunction.apply(hidden, targets, out_proj_weight, emb_weight, chunk_size, ignore_index), (targets.reshape(-1) != ignore_index).sum()
+    if z_loss_coef < 0.0:
+        raise ValueError(f"z_loss_coef must be >= 0, got {z_loss_coef}")
+    if softcap is not None and softcap <= 0.0:
+        raise ValueError(f"softcap must be > 0 when set, got {softcap}")
+
+    n_tok = (targets.reshape(-1) != ignore_index).sum()
+    triton_loss = triton_chunked_linear_cross_entropy(
+        hidden,
+        targets,
+        out_proj_weight,
+        emb_weight,
+        chunk_size=chunk_size,
+        ignore_index=ignore_index,
+        z_loss_coef=z_loss_coef,
+        softcap=softcap,
+    )
+    if triton_loss is not None:
+        return triton_loss, n_tok
+
+    if z_loss_coef == 0.0 and softcap is None:
+        return (
+            ChunkedLinearCEFunction.apply(
+                hidden, targets, out_proj_weight, emb_weight, chunk_size, ignore_index
+            ),
+            n_tok,
+        )
+
+    # PyTorch fallback supporting optional z_loss and softcap (CPU / no-triton)
+    flat_h = hidden.reshape(-1, hidden.size(-1)).float()
+    flat_t = targets.reshape(-1).to(torch.long)
+    op32 = None if out_proj_weight is None else out_proj_weight.float()
+    emb32 = emb_weight.float()
+    total = flat_h.new_zeros((), dtype=torch.float32)
+    for start in range(0, flat_h.size(0), chunk_size):
+        h_c = flat_h[start:start + chunk_size]
+        t_c = flat_t[start:start + chunk_size]
+        x = h_c if op32 is None else F.linear(h_c, op32)
+        logits = F.linear(x, emb32)
+        if softcap is not None:
+            logits = softcap * torch.tanh(logits / softcap)
+        total = total + F.cross_entropy(logits, t_c, ignore_index=ignore_index, reduction="sum")
+        if z_loss_coef > 0.0:
+            valid = t_c != ignore_index
+            if valid.any():
+                lse = torch.logsumexp(logits[valid], dim=-1)
+                total = total + z_loss_coef * lse.pow(2).sum()
+    return total, n_tok

@@ -17,27 +17,47 @@ import torch.nn.functional as F
 from torch import nn
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.rmsnorm import triton_fused_add_rmsnorm
 from neuratal.model.attention import GQAAttention
 from neuratal.model.gated_delta_net import GatedDeltaNetAttention
+from neuratal.model.mhc import MHCSublayer
 from neuratal.model.mlp import SwiGLU
 from neuratal.model.moe import MoEFFN, MoEStats
 from neuratal.model.normalization import RMSNorm
 
 
 class NeuratalBlock(nn.Module):
-    def __init__(self, config: NeuratalConfig, layer_idx: int):
+    def __init__(self, config: NeuratalConfig, layer_idx: int, *, shared_rope=None):
         super().__init__()
         self.layer_idx = layer_idx
         self.attention_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        layer_attn_type = config.layer_attention_type(layer_idx)
         self.attn = (
             GatedDeltaNetAttention(config)
-            if config.attention_type == "gated_delta"
-            else GQAAttention(config)
+            if layer_attn_type == "gated_delta"
+            else GQAAttention(config, shared_rope=shared_rope, layer_idx=layer_idx)
         )
         self.mlp_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.is_moe = bool(config.is_moe and layer_idx in config.moe_layer_indices)
         self.mlp = MoEFFN(config) if self.is_moe else SwiGLU(config)
         self.hidden_dropout = float(config.hidden_dropout)
+        self.num_residual_streams = int(config.num_residual_streams)
+        if self.num_residual_streams > 1:
+            self.mhc_attn = MHCSublayer(
+                config.hidden_size,
+                self.num_residual_streams,
+                sinkhorn_iters=config.mhc_sinkhorn_iters,
+                eps=config.rms_norm_eps,
+            )
+            self.mhc_mlp = MHCSublayer(
+                config.hidden_size,
+                self.num_residual_streams,
+                sinkhorn_iters=config.mhc_sinkhorn_iters,
+                eps=config.rms_norm_eps,
+            )
+        else:
+            self.mhc_attn = None
+            self.mhc_mlp = None
 
     def forward(
         self,
@@ -47,36 +67,65 @@ class NeuratalBlock(nn.Module):
         past_key_values=None,
         token_mask: torch.Tensor | None = None,
         return_aux: bool = False,
+        rotary_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        v0: torch.Tensor | None = None,
+        return_v0: bool = False,
     ):
-        """Run the block.
+        """Run the block."""
+        if self.mhc_attn is not None:
+            attn_in, h_post_a, h_res_a = self.mhc_attn.pre(hidden_states)
+        else:
+            attn_in = hidden_states
 
-        ``return_aux=False`` keeps the historical tensor-only return value.
-        With ``return_aux=True`` the result is ``(hidden_states, MoEStats|None)``
-        — dense layers return ``None`` for the stats, so mixed dense/MoE stacks
-        aggregate exactly the MoE layers.
-        """
-        residual = hidden_states
-        attn_out = self.attn(
-            self.attention_norm(hidden_states), positions,
-            past_key_values=past_key_values, layer_idx=self.layer_idx,
-        )
+        attn_kwargs = {"past_key_values": past_key_values, "layer_idx": self.layer_idx}
+        v0_out = None
+        if isinstance(self.attn, GQAAttention):
+            attn_kwargs["rotary_cos_sin"] = rotary_cos_sin
+            attn_kwargs["v0"] = v0
+            attn_kwargs["return_v0"] = return_v0
+        attn_res = self.attn(self.attention_norm(attn_in), positions, **attn_kwargs)
+        if return_v0 and isinstance(attn_res, tuple):
+            attn_out, v0_out = attn_res
+        else:
+            attn_out = attn_res
         if self.hidden_dropout > 0.0 and self.training:
             attn_out = F.dropout(attn_out, p=self.hidden_dropout, training=True)
-        hidden_states = residual + attn_out
+        if self.mhc_attn is not None:
+            hidden_states = self.mhc_attn.post(hidden_states, attn_out, h_post_a, h_res_a)
+            mlp_in, h_post_m, h_res_m = self.mhc_mlp.pre(hidden_states)
+            mlp_normed = self.mlp_norm(mlp_in)
+        elif (
+            hidden_states.is_cuda
+            and hidden_states.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and not (self.hidden_dropout > 0.0 and self.training)
+        ):
+            mlp_normed, hidden_states = triton_fused_add_rmsnorm(
+                attn_out, hidden_states, self.mlp_norm.weight, self.mlp_norm.eps
+            )
+        else:
+            hidden_states = hidden_states + attn_out
+            mlp_normed = self.mlp_norm(hidden_states)
 
-        residual = hidden_states
         stats: MoEStats | None = None
         if self.is_moe:
             mlp_out, stats = self.mlp(
-                self.mlp_norm(hidden_states),
+                mlp_normed,
                 compute_aux=return_aux,
                 token_mask=token_mask,
             )
         else:
-            mlp_out = self.mlp(self.mlp_norm(hidden_states))
+            mlp_out = self.mlp(mlp_normed)
         if self.hidden_dropout > 0.0 and self.training:
             mlp_out = F.dropout(mlp_out, p=self.hidden_dropout, training=True)
-        hidden_states = residual + mlp_out
+        if self.mhc_mlp is not None:
+            hidden_states = self.mhc_mlp.post(hidden_states, mlp_out, h_post_m, h_res_m)
+        else:
+            hidden_states = hidden_states + mlp_out
+
+        if return_aux and return_v0:
+            return hidden_states, stats, v0_out
         if return_aux:
             return hidden_states, stats
+        if return_v0:
+            return hidden_states, v0_out
         return hidden_states

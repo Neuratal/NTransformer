@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.swiglu import triton_swiglu
 
 
 class SwiGLU(nn.Module):
@@ -30,14 +31,21 @@ class SwiGLU(nn.Module):
         # (weight rows = cat([W_gate, W_up], dim=0)). Split after projection.
         self.gate_up_proj = nn.Linear(self.hidden_size, 2 * self.intermediate_size, bias=False)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
+        self._slice_intermediate: int | None = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Any leading dims are allowed: the dense block uses [B, T, D] while
         # expert dispatch uses [tokens, D]. Both are the same row-wise math.
         if x.dim() < 2:
             raise ValueError(f"expected input with at least 2 dims, got {x.dim()}-D")
-        gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
-        return self.down_proj(F.silu(gate) * up)
+        I_s = self._slice_intermediate
+        if I_s is not None and I_s < self.intermediate_size:
+            I = self.intermediate_size
+            w_gu = self.gate_up_proj.weight
+            w_slice = torch.cat((w_gu[:I_s], w_gu[I : I + I_s]), dim=0)
+            w_down = self.down_proj.weight[:, :I_s]
+            return F.linear(triton_swiglu(F.linear(x, w_slice)), w_down)
+        return self.down_proj(triton_swiglu(self.gate_up_proj(x)))
 
     def extra_repr(self) -> str:
         return f"hidden_size={self.hidden_size}, intermediate_size={self.intermediate_size}"

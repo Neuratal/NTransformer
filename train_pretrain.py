@@ -56,7 +56,9 @@ def build_model_config(
     embedding_size: int = 16,
     max_position_embeddings: int = 512,
     vocab_size: int = V,
-    device: str | None = None,
+    frontier: bool = False,
+    moe: bool = False,
+    gradient_checkpointing: bool = False,
 ) -> NeuratalConfig:
     """Build a small, full-vocabulary pretrain config.
 
@@ -64,6 +66,24 @@ def build_model_config(
     embedding matrix cheap relative to the 262k vocab while still exercising
     the tied-output-projection code path.
     """
+    extra: dict = {}
+    if frontier:
+        extra.update(
+            qk_norm=True,
+            use_value_residual=True,
+            attn_logit_softcap=50.0,
+            final_logit_softcap=30.0,
+            residual_init_scale=True,
+        )
+    if moe:
+        extra.update(
+            num_experts=4,
+            num_experts_per_token=2,
+            expert_hidden_dim=intermediate_size,
+            router_type="sigmoid_topk" if frontier else "topk",
+            router_load_balancing="aux_free" if frontier else "aux_loss",
+            shared_expert=frontier,
+        )
     return NeuratalConfig(
         vocab_size=vocab_size,
         hidden_size=hidden_size,
@@ -74,9 +94,10 @@ def build_model_config(
         embedding_size=embedding_size,
         max_position_embeddings=max_position_embeddings,
         attention_implementation="sdpa",
-        attention_type="gqa",
-        gradient_checkpointing=False,
+        attention_type="hybrid" if (frontier and num_hidden_layers >= 4) else "gqa",
+        gradient_checkpointing=gradient_checkpointing,
         dtype="float32",
+        **extra,
     )
 
 
@@ -91,6 +112,8 @@ def build_train_config(
     out_dir: str = "checkpoints/pretrain_smoke",
     seed: int = 1234,
     device: str = "cpu",
+    optimizer: str = "adamw",
+    elastic_training: bool = False,
 ) -> TrainConfig:
     """Build a bounded training config for a smoke/pretrain run."""
     return TrainConfig(
@@ -102,6 +125,8 @@ def build_train_config(
         weight_decay=0.1,
         grad_clip_norm=1.0,
         gradient_accumulation_steps=1,
+        optimizer=optimizer,
+        elastic_training=elastic_training,
         precision=precision,
         eval_every_steps=500,
         log_every_steps=10,
@@ -147,6 +172,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--embedding-size", type=int, default=16)
     parser.add_argument("--max-positions", type=int, default=512)
     parser.add_argument("--vocab-size", type=int, default=V)
+    parser.add_argument("--optimizer", default="adamw", choices=["adamw", "muon", "adamw_int8", "sgd"])
+    parser.add_argument("--frontier", action="store_true", help="enable frontier architecture features")
+    parser.add_argument("--moe", action="store_true", help="enable Mixture-of-Experts FFN")
+    parser.add_argument("--elastic", action="store_true", help="enable Matryoshka/elastic co-training")
+    parser.add_argument("--grad-checkpointing", action="store_true", help="enable activation checkpointing")
     return parser.parse_args(argv)
 
 
@@ -162,6 +192,9 @@ def main(argv: list[str] | None = None) -> tuple[NeuratalModel, list[dict]]:
         embedding_size=args.embedding_size,
         max_position_embeddings=args.max_positions,
         vocab_size=args.vocab_size,
+        frontier=args.frontier,
+        moe=args.moe,
+        gradient_checkpointing=args.grad_checkpointing,
     )
     model = NeuratalModel(model_cfg)
 
@@ -175,6 +208,8 @@ def main(argv: list[str] | None = None) -> tuple[NeuratalModel, list[dict]]:
         out_dir=args.out_dir,
         seed=args.seed,
         device=args.device,
+        optimizer=args.optimizer,
+        elastic_training=args.elastic,
     )
 
     num_sequences = max(4 * args.batch_size, 64)

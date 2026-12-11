@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Neuratal Transformer Contributors
-"""Optimizer and LR schedule — pluggable factory.
-
-Built-in: AdamW (default), SGD-momentum. Muon can be added by implementing the
-same factory contract without touching the engine.
-"""
+"""Optimizers and LR schedules — Fused AdamW, MuonAdamW, Int8AdamW, SGD, Cosine & WSD."""
 
 from __future__ import annotations
 
@@ -14,11 +10,318 @@ from typing import Any
 import torch
 
 
-def build_optimizer(model: torch.nn.Module, name: str = "adamw",
-                    learning_rate: float = 3e-4,
-                    weight_decay: float = 0.1,
-                    betas: tuple[float, float] = (0.9, 0.95),
-                    eps: float = 1e-8) -> torch.optim.Optimizer:
+# ---------------------------------------------------------------------
+# Newton-Schulz orthogonalization for Muon (Keller Jordan et al. / Moonlight)
+# ---------------------------------------------------------------------
+def _zeropower_via_newtonschulz5_batched(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Batched 5-step quintic Newton-Schulz for ``G`` of shape ``[B, M, N]``."""
+    a, b, c = (3.4445, -4.7750, 2.0315)
+    work_dtype = torch.bfloat16 if G.is_cuda else torch.float32
+    X = G.to(work_dtype)
+    transposed = X.size(1) > X.size(2)
+    if transposed:
+        X = X.transpose(1, 2)
+    norms = X.flatten(1).norm(dim=1).clamp_min(1e-7).view(-1, 1, 1)
+    X = X / norms
+    for _ in range(steps):
+        A = torch.bmm(X, X.transpose(1, 2))
+        B = b * A + c * torch.bmm(A, A)
+        X = a * X + torch.bmm(B, X)
+    if transposed:
+        X = X.transpose(1, 2)
+    return X
+
+
+class MuonAdamW(torch.optim.Optimizer):
+    """Hybrid Muon + AdamW optimizer.
+
+    * 2-D hidden matrix weights (attention, MLP, GDN, experts) use Nesterov
+      momentum + 5-step Newton-Schulz orthogonalization with Moonlight RMS
+      scaling ``0.2 * sqrt(max(m, n))`` and decoupled weight decay.
+    * Embeddings, output projections, MoE routers, and 1-D parameters (norms,
+      biases) use standard decoupled AdamW.
+    """
+
+    def __init__(
+        self,
+        params,
+        lr: float = 3e-4,
+        weight_decay: float = 0.1,
+        momentum: float = 0.95,
+        nesterov: bool = True,
+        ns_steps: int = 5,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+    ):
+        defaults = dict(
+            lr=lr,
+            weight_decay=weight_decay,
+            momentum=momentum,
+            nesterov=nesterov,
+            ns_steps=ns_steps,
+            betas=betas,
+            eps=eps,
+            kind="adamw",
+        )
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            kind = group.get("kind", "adamw")
+            lr = group["lr"]
+            wd = group["weight_decay"]
+
+            if kind == "muon":
+                mom = group["momentum"]
+                nesterov = group["nesterov"]
+                ns_steps = group["ns_steps"]
+                # Group by (shape, device, dtype) so Newton-Schulz runs via batched bmm
+                buckets: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+                for p in group["params"]:
+                    if p.grad is None or p.grad.ndim != 2:
+                        continue
+                    g = p.grad
+                    state = self.state[p]
+                    if "momentum_buffer" not in state:
+                        state["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
+                    buf = state["momentum_buffer"]
+                    g32 = g.float()
+                    buf.mul_(mom).add_(g32)
+                    update = g32.add(buf, alpha=mom) if nesterov else buf
+                    buckets.setdefault((p.shape, p.device, p.dtype), []).append((p, update))
+
+                for (shape, _, pdtype), items in buckets.items():
+                    scale = 0.2 * math.sqrt(max(shape[0], shape[1]))
+                    stacked = torch.stack([u for _, u in items], dim=0)
+                    orthos = _zeropower_via_newtonschulz5_batched(stacked, steps=ns_steps).to(pdtype)
+                    if wd != 0.0:
+                        torch._foreach_mul_([p for p, _ in items], 1.0 - lr * wd)
+                    torch._foreach_add_(
+                        [p for p, _ in items],
+                        list(orthos.unbind(0)),
+                        alpha=-lr * scale,
+                    )
+            else:
+                beta1, beta2 = group["betas"]
+                eps = group["eps"]
+                # Read step once per group (all params in group advance together) to avoid N host syncs
+                group_step: int | None = None
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    g = p.grad
+                    state = self.state[p]
+                    if len(state) == 0:
+                        state["step"] = torch.zeros((), dtype=torch.int64, device=p.device)
+                        state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+                    step_t = state["step"]
+                    step_t.add_(1)
+                    if group_step is None:
+                        group_step = int(step_t.item())
+                    exp_avg = state["exp_avg"]
+                    exp_avg_sq = state["exp_avg_sq"]
+                    g32 = g.float()
+                    exp_avg.mul_(beta1).add_(g32, alpha=1.0 - beta1)
+                    exp_avg_sq.mul_(beta2).addcmul_(g32, g32, value=1.0 - beta2)
+                    bc1 = 1.0 - beta1 ** group_step
+                    bc2 = 1.0 - beta2 ** group_step
+                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.addcdiv_(exp_avg / bc1, denom, value=-lr)
+        return loss
+
+
+# ---------------------------------------------------------------------
+# Blockwise INT8 Memory-Efficient AdamW (~74% less optimizer VRAM)
+# ---------------------------------------------------------------------
+def _quantize_signed_block(x: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    flat = x.reshape(-1)
+    n = flat.numel()
+    pad = (block_size - (n % block_size)) % block_size
+    if pad:
+        flat = torch.nn.functional.pad(flat, (0, pad))
+    blocks = flat.view(-1, block_size)
+    scales = (blocks.abs().amax(dim=-1) / 127.0).clamp_min(1e-12)
+    q = torch.clamp(torch.round(blocks / scales.unsqueeze(-1)), -127, 127).to(torch.int8).view(-1)[:n]
+    return q, scales.to(torch.float32)
+
+
+def _dequantize_signed_block(q: torch.Tensor, scales: torch.Tensor, block_size: int, shape: torch.Size) -> torch.Tensor:
+    n = q.numel()
+    pad = (block_size - (n % block_size)) % block_size
+    flat = q.float()
+    if pad:
+        flat = torch.nn.functional.pad(flat, (0, pad))
+    out = (flat.view(-1, block_size) * scales.unsqueeze(-1)).view(-1)[:n]
+    return out.view(shape)
+
+
+def _quantize_log_unsigned_block(
+    x: torch.Tensor, block_size: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Log-domain blockwise uint8 quantization for ``exp_avg_sq`` (0 reserved for exact zero)."""
+    flat = x.reshape(-1).clamp_min(0.0)
+    n = flat.numel()
+    pad = (block_size - (n % block_size)) % block_size
+    if pad:
+        flat = torch.nn.functional.pad(flat, (0, pad))
+    blocks = flat.view(-1, block_size)
+    pos = blocks > 0.0
+    log_v = torch.log(blocks.clamp_min(1e-30))
+    # Compute per-block min/max over positive entries only
+    min_l = torch.where(pos, log_v, torch.full_like(log_v, 1e9)).amin(dim=-1)
+    max_l = torch.where(pos, log_v, torch.full_like(log_v, -1e9)).amax(dim=-1)
+    has_pos = pos.any(dim=-1)
+    min_l = torch.where(has_pos, min_l, torch.zeros_like(min_l))
+    max_l = torch.where(has_pos, max_l, torch.zeros_like(max_l))
+    step = ((max_l - min_l) / 254.0).clamp_min(1e-6)
+    q_pos = 1 + torch.clamp(torch.round((log_v - min_l.unsqueeze(-1)) / step.unsqueeze(-1)), 0, 254)
+    q = torch.where(pos, q_pos, torch.zeros_like(q_pos)).to(torch.uint8).view(-1)[:n]
+    return q, min_l.to(torch.float32), step.to(torch.float32)
+
+
+def _dequantize_log_unsigned_block(
+    q: torch.Tensor, min_l: torch.Tensor, step: torch.Tensor, block_size: int, shape: torch.Size
+) -> torch.Tensor:
+    n = q.numel()
+    pad = (block_size - (n % block_size)) % block_size
+    flat_q = q
+    if pad:
+        flat_q = torch.nn.functional.pad(flat_q, (0, pad))
+    qb = flat_q.view(-1, block_size)
+    vals = torch.exp((min_l.unsqueeze(-1) + (qb.float() - 1.0) * step.unsqueeze(-1)).clamp(max=30.0))
+    out = torch.where(qb > 0, vals, torch.zeros_like(vals)).view(-1)[:n]
+    return out.view(shape)
+
+
+class Int8AdamW(torch.optim.Optimizer):
+    """Blockwise 8-bit AdamW cutting optimizer state VRAM from 8 B/param to ~2.05 B/param."""
+
+    def __init__(
+        self,
+        params,
+        lr: float = 3e-4,
+        weight_decay: float = 0.1,
+        betas: tuple[float, float] = (0.9, 0.95),
+        eps: float = 1e-8,
+        block_size: int = 256,
+    ):
+        defaults = dict(
+            lr=lr,
+            weight_decay=weight_decay,
+            betas=betas,
+            eps=eps,
+            block_size=block_size,
+        )
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = group["lr"]
+            wd = group["weight_decay"]
+            beta1, beta2 = group["betas"]
+            eps = group["eps"]
+            bs = group["block_size"]
+
+            group_step: int | None = None
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                g32 = p.grad.float()
+                state = self.state[p]
+                if len(state) == 0:
+                    n = p.numel()
+                    nb = max(1, (n + bs - 1) // bs)
+                    state["step"] = torch.zeros((), dtype=torch.int64, device=p.device)
+                    state["m_q"] = torch.zeros(n, dtype=torch.int8, device=p.device)
+                    state["m_scale"] = torch.ones(nb, dtype=torch.float32, device=p.device)
+                    state["v_q"] = torch.zeros(n, dtype=torch.uint8, device=p.device)
+                    state["v_min"] = torch.zeros(nb, dtype=torch.float32, device=p.device)
+                    state["v_step"] = torch.ones(nb, dtype=torch.float32, device=p.device)
+
+                state["step"].add_(1)
+                if group_step is None:
+                    group_step = int(state["step"].item())
+
+                m = _dequantize_signed_block(state["m_q"], state["m_scale"], bs, p.shape)
+                v = _dequantize_log_unsigned_block(state["v_q"], state["v_min"], state["v_step"], bs, p.shape)
+
+                m.mul_(beta1).add_(g32, alpha=1.0 - beta1)
+                v.mul_(beta2).addcmul_(g32, g32, value=1.0 - beta2)
+
+                m_q, m_s = _quantize_signed_block(m, bs)
+                v_q, v_min, v_step = _quantize_log_unsigned_block(v, bs)
+                state["m_q"].copy_(m_q)
+                state["m_scale"].copy_(m_s)
+                state["v_q"].copy_(v_q)
+                state["v_min"].copy_(v_min)
+                state["v_step"].copy_(v_step)
+
+                bc1 = 1.0 - beta1 ** group_step
+                bc2 = 1.0 - beta2 ** group_step
+                denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
+                if wd != 0.0:
+                    p.mul_(1.0 - lr * wd)
+                p.addcdiv_(m / bc1, denom, value=-lr)
+        return loss
+
+
+# ---------------------------------------------------------------------
+# Factory
+# ---------------------------------------------------------------------
+def _is_muon_excluded(name: str) -> bool:
+    return (
+        "embed_tokens" in name
+        or "token_embedding" in name
+        or "output_projection" in name
+        or "lm_head" in name
+        or ".router." in name
+    )
+
+
+def build_optimizer(
+    model: torch.nn.Module,
+    name: str = "adamw",
+    learning_rate: float = 3e-4,
+    weight_decay: float = 0.1,
+    betas: tuple[float, float] = (0.9, 0.95),
+    eps: float = 1e-8,
+) -> torch.optim.Optimizer:
+    name_l = name.lower()
+    if name_l == "muon":
+        muon_params, adamw_decay, adamw_no_decay = [], [], []
+        for pname, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if p.dim() == 2 and not _is_muon_excluded(pname):
+                muon_params.append(p)
+            elif p.dim() >= 2:
+                adamw_decay.append(p)
+            else:
+                adamw_no_decay.append(p)
+        groups = []
+        if muon_params:
+            groups.append({"params": muon_params, "weight_decay": weight_decay, "kind": "muon"})
+        if adamw_decay:
+            groups.append({"params": adamw_decay, "weight_decay": weight_decay, "kind": "adamw"})
+        if adamw_no_decay:
+            groups.append({"params": adamw_no_decay, "weight_decay": 0.0, "kind": "adamw"})
+        return MuonAdamW(groups, lr=learning_rate, weight_decay=weight_decay, betas=betas, eps=eps)
+
     decay, no_decay = [], []
     for p in model.parameters():
         if not p.requires_grad:
@@ -29,14 +332,22 @@ def build_optimizer(model: torch.nn.Module, name: str = "adamw",
         {"params": decay, "weight_decay": weight_decay},
         {"params": no_decay, "weight_decay": 0.0},
     ]
-    name = name.lower()
-    if name == "adamw":
-        return torch.optim.AdamW(groups, lr=learning_rate, betas=betas, eps=eps)
-    if name == "sgd":
+    if name_l == "adamw":
+        all_params = decay + no_decay
+        can_fused = bool(all_params) and all(
+            p.is_cuda and p.is_floating_point() for p in all_params
+        )
+        return torch.optim.AdamW(groups, lr=learning_rate, betas=betas, eps=eps, fused=can_fused)
+    if name_l == "adamw_int8":
+        return Int8AdamW(groups, lr=learning_rate, weight_decay=weight_decay, betas=betas, eps=eps)
+    if name_l == "sgd":
         return torch.optim.SGD(groups, lr=learning_rate, momentum=0.9, nesterov=True)
-    raise ValueError(f"unknown optimizer {name!r} (supported: adamw, sgd)")
+    raise ValueError(f"unknown optimizer {name!r} (supported: adamw, muon, adamw_int8, sgd)")
 
 
+# ---------------------------------------------------------------------
+# LR Schedules
+# ---------------------------------------------------------------------
 class WarmupCosineSchedule:
     """Linear warmup -> cosine decay to ``min_lr_ratio * base_lr``.
 
@@ -60,9 +371,6 @@ class WarmupCosineSchedule:
         self.min_lr_ratio = min_lr_ratio
         self.base_lrs = [g["lr"] for g in optimizer.param_groups]
         self._step = 0
-        # Apply the schedule from step 0 so the first optimizer step already
-        # runs at the warmup LR (lr_at(0)); otherwise the first step would
-        # run at the full base LR even mid-warmup.
         self._apply(self.lr_at(0))
 
     def state_dict(self) -> dict[str, Any]:
@@ -99,10 +407,6 @@ class WarmupCosineSchedule:
                 f"has {len(self.base_lrs)} param group(s); refusing to restore a mismatched schedule"
             )
         self.base_lrs = restored_lrs
-        # Reapply the LR the param groups held at save time: the groups always
-        # hold lr_at(_step) (lr_at(0) when saved at step 0). This keeps a
-        # resumed run's first optimizer step at exactly the LR the interrupted
-        # run would have used.
         self._apply(self.lr_at(self._step))
 
     def _apply(self, lrs: list[float]) -> None:
@@ -154,15 +458,53 @@ class WarmupCosineSchedule:
         return [base * (min_lr + (1.0 - min_lr) * cosine) for base in self.base_lrs]
 
     def step(self) -> None:
-        # Advance to the NEXT schedule position before computing the LR, so
-        # that after k step() calls the param groups hold lr_at(k). With the
-        # construction-time lr_at(0), the first optimizer step runs at lr_at(0),
-        # the second at lr_at(1), ..., and the total_steps-th scheduler step
-        # lands exactly on lr_at(total_steps) (the min_lr floor).
         self._step += 1
-        lrs = self.lr_at(self._step)
-        self._apply(lrs)
+        self._apply(self.lr_at(self._step))
 
     @property
     def current_step(self) -> int:
         return self._step
+
+
+class WarmupStableDecaySchedule(WarmupCosineSchedule):
+    """Warmup -> Stable constant plateau -> Cosine decay over the final ``decay_steps``."""
+
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        warmup_steps: int,
+        total_steps: int,
+        decay_steps: int = 0,
+        min_lr_ratio: float = 0.1,
+    ):
+        if decay_steps < 0 or warmup_steps + decay_steps > total_steps:
+            raise ValueError(
+                f"invalid WSD schedule: warmup={warmup_steps}, decay={decay_steps}, total={total_steps}"
+            )
+        self.decay_steps = int(decay_steps) if decay_steps > 0 else max(1, total_steps // 5)
+        if warmup_steps + self.decay_steps > total_steps:
+            self.decay_steps = max(1, total_steps - warmup_steps)
+        super().__init__(optimizer, warmup_steps=warmup_steps, total_steps=total_steps, min_lr_ratio=min_lr_ratio)
+
+    def state_dict(self) -> dict[str, Any]:
+        d = super().state_dict()
+        d["decay_steps"] = self.decay_steps
+        return d
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if "decay_steps" in state:
+            self.decay_steps = self._require_int("decay_steps", state["decay_steps"])
+        super().load_state_dict(state)
+
+    def lr_at(self, step: int) -> list[float]:
+        if step < self.warmup_steps:
+            scale = (step + 1) / self.warmup_steps if self.warmup_steps > 0 else 1.0
+            return [base * scale for base in self.base_lrs]
+        decay_start = max(self.warmup_steps, self.total_steps - self.decay_steps)
+        if step < decay_start:
+            return list(self.base_lrs)
+        progress = (step - decay_start) / max(1, self.total_steps - decay_start)
+        progress = min(progress, 1.0)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        min_lr = self.min_lr_ratio
+        return [base * (min_lr + (1.0 - min_lr) * cosine) for base in self.base_lrs]

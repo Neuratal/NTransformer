@@ -33,6 +33,7 @@ Design contract:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
@@ -46,7 +47,11 @@ import torch.distributed as dist
 
 from neuratal.model.model import NeuratalModel
 from neuratal.training.chunked_linear_ce import chunked_linear_cross_entropy
-from neuratal.training.optim import WarmupCosineSchedule, build_optimizer
+from neuratal.training.optim import (
+    WarmupCosineSchedule,
+    WarmupStableDecaySchedule,
+    build_optimizer,
+)
 from neuratal.training.checkpoint import save_training_checkpoint, resume_training_checkpoint
 
 
@@ -64,8 +69,19 @@ class TrainConfig:
     weight_decay: float = 0.1
     grad_clip_norm: float = 1.0
     gradient_accumulation_steps: int = 4
+    optimizer: str = "adamw"                 # "adamw" | "muon" | "adamw_int8" | "sgd"
+    scheduler: str = "warmup_cosine"         # "warmup_cosine" | "wsd"
+    wsd_decay_steps: int = 0
+    grad_spike_threshold: Optional[float] = None
+    # cross-entropy / frontier / elastic options
+    ce_chunk_size: Optional[int] = None
+    ce_z_loss_coef: float = 0.0
+    elastic_training: bool = False
+    elastic_sub_configs: Optional[list[dict]] = None
+    elastic_distill_coef: float = 0.0
     # precision
     precision: str = "bfloat16"  # "float32" | "bfloat16" | "float16"
+    allow_tf32: bool = True
     # validation / logging
     eval_every_steps: int = 200
     log_every_steps: int = 20
@@ -115,35 +131,64 @@ def _head_out_proj_weight(core: torch.nn.Module):
     return out_proj.weight if out_proj is not None else None
 
 
+def _compute_lm_and_mtp_loss(
+    core: NeuratalModel,
+    hidden: torch.Tensor,
+    ids: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    ce_chunk_size: Optional[int],
+    ce_z_loss_coef: float,
+):
+    softcap = core.config.final_logit_softcap
+    op_w = _head_out_proj_weight(core)
+    emb_w = core.embed_tokens.embedding_weight
+    total_loss, n_tok = chunked_linear_cross_entropy(
+        hidden, labels, op_w, emb_w,
+        chunk_size=ce_chunk_size,
+        z_loss_coef=ce_z_loss_coef,
+        softcap=softcap,
+    )
+    if core.mtp_heads:
+        mtp_hs = core.forward_mtp_hidden(hidden, ids)
+        mtp_losses = []
+        for k_idx, h_k in enumerate(mtp_hs, start=1):
+            t_k = labels[:, k_idx:]
+            if t_k.numel() > 0:
+                ml, mn = chunked_linear_cross_entropy(
+                    h_k, t_k, op_w, emb_w,
+                    chunk_size=ce_chunk_size,
+                    z_loss_coef=ce_z_loss_coef,
+                    softcap=softcap,
+                )
+                mtp_losses.append(ml / mn.clamp_min(1))
+        if mtp_losses:
+            mtp_term = (sum(mtp_losses) / len(mtp_losses)) * float(core.config.mtp_loss_weight)
+            total_loss = total_loss + mtp_term * n_tok.clamp_min(1)
+    return total_loss, n_tok
+
+
 class _DDPLossModule(torch.nn.Module):
-    """Internal DDP-facing joint forward: hidden-only encoding + chunked LM loss.
+    """Internal DDP-facing joint forward: hidden-only encoding + chunked LM loss."""
 
-    DDP's reducer contracts on parameters in the wrapped forward's autograd
-    graph. The v1.x engine applied the tied LM head *outside* the wrapped
-    forward (inside :func:`chunked_linear_cross_entropy`), so
-    ``output_projection.out_proj.weight`` never appeared in the forward graph.
-    Combined with ``find_unused_parameters=True`` the reducer marked that
-    parameter "ready (unused)" at the end of the forward, and its autograd
-    hook firing during backward crashed the reducer with "marked as ready
-    twice" (every factorized-tied-head MoE, on the first backward).
-
-    This module performs hidden-only encoding *and* the chunked LM loss inside
-    one wrapped forward, so every reducer-relevant parameter (including the
-    factorized tied head's ``out_proj.weight``) is consumed inside the forward
-    graph. The loss path is exactly the chunked cross-entropy — mathematically
-    identical to the external version, at O(chunk) memory (no full logits).
-    """
-
-    def __init__(self, model: NeuratalModel):
+    def __init__(
+        self,
+        model: NeuratalModel,
+        *,
+        ce_chunk_size: Optional[int] = None,
+        ce_z_loss_coef: float = 0.0,
+    ):
         super().__init__()
         self.model = model
+        self.ce_chunk_size = ce_chunk_size
+        self.ce_z_loss_coef = float(ce_z_loss_coef)
 
     def forward(self, input_ids, labels):  # -> (sum_loss, n_tokens, MoEStats|None)
-        out = self.model(input_ids=input_ids, output_hidden_only=True, return_aux=True)
-        hidden, moe_stats = out
-        total_loss, n_tok = chunked_linear_cross_entropy(
-            hidden, labels, _head_out_proj_weight(self.model),
-            self.model.embed_tokens.embedding_weight,
+        hidden, moe_stats = self.model(input_ids=input_ids, output_hidden_only=True, return_aux=True)
+        total_loss, n_tok = _compute_lm_and_mtp_loss(
+            self.model, hidden, input_ids, labels,
+            ce_chunk_size=self.ce_chunk_size,
+            ce_z_loss_coef=self.ce_z_loss_coef,
         )
         return total_loss, n_tok, moe_stats
 
@@ -171,6 +216,22 @@ def _moe_log_fields(stats_sum, micro_count: int) -> dict:
         "aux_loss": float((stats_sum["aux"] / micro_count).item()),
         "router_z_loss": float((stats_sum["z"] / micro_count).item()),
     }
+
+
+@contextlib.contextmanager
+def _tf32_context(enabled: bool):
+    if not enabled:
+        yield
+        return
+    prev_mm = torch.backends.cuda.matmul.allow_tf32
+    prev_cudnn = torch.backends.cudnn.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_mm
+        torch.backends.cudnn.allow_tf32 = prev_cudnn
 
 
 def train(
@@ -208,7 +269,11 @@ def train(
     if world_size > 1:
         local_rank = rank % max(1, torch.cuda.device_count())
         device_ids = [local_rank] if cfg.device == "cuda" else None
-        wrapper = _DDPLossModule(model).to(cfg.device)
+        wrapper = _DDPLossModule(
+            model,
+            ce_chunk_size=cfg.ce_chunk_size,
+            ce_z_loss_coef=cfg.ce_z_loss_coef,
+        ).to(cfg.device)
         ddp_model = torch.nn.parallel.DistributedDataParallel(
             wrapper, device_ids=device_ids,
             # An MoE micro-batch can route zero tokens to some expert; a
@@ -218,24 +283,48 @@ def train(
         )
     train_module = ddp_model if ddp_model is not None else model
 
-    optimizer = build_optimizer(train_module, name="adamw", learning_rate=cfg.learning_rate,
-                                weight_decay=cfg.weight_decay)
+    optimizer = build_optimizer(
+        train_module,
+        name=cfg.optimizer,
+        learning_rate=cfg.learning_rate,
+        weight_decay=cfg.weight_decay,
+    )
     requested_total = max_steps or cfg.max_steps
+    sched_cls = WarmupStableDecaySchedule if cfg.scheduler == "wsd" else WarmupCosineSchedule
+    sched_kwargs = {"decay_steps": cfg.wsd_decay_steps} if cfg.scheduler == "wsd" else {}
     if resume_from is not None:
         # The checkpoint's own schedule wins on resume — construct with
         # arguments guaranteed to pass validation, then let resume restore
         # warmup_steps/total_steps from the checkpoint (which revalidates).
         ctor_total = max(1, requested_total)
         ctor_warmup = min(cfg.warmup_steps, ctor_total - 1)
-        scheduler = WarmupCosineSchedule(optimizer, warmup_steps=ctor_warmup,
-                                         total_steps=ctor_total, min_lr_ratio=cfg.min_lr_ratio)
+        if cfg.scheduler == "wsd":
+            sched_kwargs["decay_steps"] = min(cfg.wsd_decay_steps, max(0, ctor_total - ctor_warmup))
+        scheduler = sched_cls(optimizer, warmup_steps=ctor_warmup,
+                              total_steps=ctor_total, min_lr_ratio=cfg.min_lr_ratio, **sched_kwargs)
     else:
-        scheduler = WarmupCosineSchedule(optimizer, warmup_steps=cfg.warmup_steps,
-                                         total_steps=requested_total, min_lr_ratio=cfg.min_lr_ratio)
+        scheduler = sched_cls(optimizer, warmup_steps=cfg.warmup_steps,
+                              total_steps=requested_total, min_lr_ratio=cfg.min_lr_ratio, **sched_kwargs)
     use_amp = cfg.precision in ("bfloat16", "float16") and _device_of(model).type == "cuda"
     amp_dtype = torch.bfloat16 if cfg.precision == "bfloat16" else torch.float16
     use_scaler = cfg.precision == "float16" and _device_of(model).type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+    enable_tf32 = _device_of(model).type == "cuda" and cfg.allow_tf32 and cfg.precision != "float32"
+    core = model.module if hasattr(model, "module") else model
+
+    with _tf32_context(enable_tf32):
+        return _run_train_loop(
+            model, train_module, ddp_model, core, optimizer, scheduler,
+            train_data, val_data, cfg, is_main, use_amp, amp_dtype, use_scaler,
+            scaler, requested_total, resume_from,
+        )
+
+
+def _run_train_loop(
+    model, train_module, ddp_model, core, optimizer, scheduler,
+    train_data, val_data, cfg, is_main, use_amp, amp_dtype, use_scaler,
+    scaler, requested_total, resume_from,
+):
 
     out_dir = Path(cfg.out_dir)
     if is_main:
@@ -295,15 +384,46 @@ def train(
         if ddp_model is not None:
             return ddp_model(ids, labels)
         hidden, moe_stats = model(input_ids=ids, output_hidden_only=True, return_aux=True)
-        total_loss, n_tok = chunked_linear_cross_entropy(
-            hidden, labels,
-            _head_out_proj_weight(core),
-            core.embed_tokens.embedding_weight,
+        total_loss, n_tok = _compute_lm_and_mtp_loss(
+            core, hidden, ids, labels,
+            ce_chunk_size=cfg.ce_chunk_size,
+            ce_z_loss_coef=cfg.ce_z_loss_coef,
         )
+        if cfg.elastic_training:
+            from neuratal.elastic import ElasticSliceSpec, elastic_slice
+
+            raw_specs = cfg.elastic_sub_configs if cfg.elastic_sub_configs else [0.5]
+            sub_losses = []
+            distill_terms = []
+            parent_h = hidden.detach() if cfg.elastic_distill_coef > 0 else None
+            for raw_spec in raw_specs:
+                if isinstance(raw_spec, dict):
+                    spec = ElasticSliceSpec(**raw_spec)
+                else:
+                    spec = raw_spec
+                with elastic_slice(core, spec):
+                    sub_h, _ = model(input_ids=ids, output_hidden_only=True, return_aux=True)
+                    sub_l, _ = _compute_lm_and_mtp_loss(
+                        core, sub_h, ids, labels,
+                        ce_chunk_size=cfg.ce_chunk_size,
+                        ce_z_loss_coef=cfg.ce_z_loss_coef,
+                    )
+                    sub_losses.append(sub_l)
+                    if parent_h is not None:
+                        distill_terms.append(
+                            torch.nn.functional.mse_loss(sub_h.float(), parent_h.float())
+                        )
+            if sub_losses:
+                mean_sub = sum(sub_losses) / len(sub_losses)
+                total_loss = 0.5 * total_loss + 0.5 * mean_sub
+            if distill_terms:
+                d_loss = (sum(distill_terms) / len(distill_terms)) * float(cfg.elastic_distill_coef)
+                total_loss = total_loss + d_loss * n_tok.clamp_min(1)
         return total_loss, n_tok, moe_stats
 
     iteration_cap = max(total_steps + 1000, 4 * total_steps)
     iterations = 0
+    grad_norm_ema: Optional[float] = None
     last_progress_log = time.perf_counter()
     while global_step < total_steps:
         if cfg.deadline_unix is not None and time.time() > cfg.deadline_unix:
@@ -328,7 +448,7 @@ def train(
         z_sum = torch.zeros((), device=_device_of(model))
         stats_sum = None
         micro_done = 0
-        for _ in range(cfg.gradient_accumulation_steps):
+        for micro_idx in range(cfg.gradient_accumulation_steps):
             try:
                 batch = next(data_iter)
             except StopIteration:
@@ -336,24 +456,30 @@ def train(
                 batch = next(data_iter)
             ids = batch["input_ids"].to(cfg.device, non_blocking=True)
             labels = batch["labels"].to(cfg.device, non_blocking=True)
-            with torch.autocast(device_type=_device_of(model).type, dtype=amp_dtype, enabled=use_amp):
-                total_loss, n_tok, moe_stats = joint_loss(ids, labels)
-                lm_loss = total_loss / n_tok.clamp_min(1)
-                aux_loss = (
-                    moe_stats.aux_loss
-                    if moe_stats is not None and moe_stats.aux_loss is not None
-                    else lm_loss.new_zeros(())
-                )
-                z_loss = (
-                    moe_stats.z_loss
-                    if moe_stats is not None and moe_stats.z_loss is not None
-                    else lm_loss.new_zeros(())
-                )
-                loss = lm_loss + aux_loss + z_loss
-            if use_scaler:
-                scaler.scale(loss / cfg.gradient_accumulation_steps).backward()
-            else:
-                (loss / cfg.gradient_accumulation_steps).backward()
+            sync_ctx = (
+                ddp_model.no_sync()
+                if ddp_model is not None and micro_idx < cfg.gradient_accumulation_steps - 1
+                else contextlib.nullcontext()
+            )
+            with sync_ctx:
+                with torch.autocast(device_type=_device_of(model).type, dtype=amp_dtype, enabled=use_amp):
+                    total_loss, n_tok, moe_stats = joint_loss(ids, labels)
+                    lm_loss = total_loss / n_tok.clamp_min(1)
+                    aux_loss = (
+                        moe_stats.aux_loss
+                        if moe_stats is not None and moe_stats.aux_loss is not None
+                        else lm_loss.new_zeros(())
+                    )
+                    z_loss = (
+                        moe_stats.z_loss
+                        if moe_stats is not None and moe_stats.z_loss is not None
+                        else lm_loss.new_zeros(())
+                    )
+                    loss = lm_loss + aux_loss + z_loss
+                if use_scaler:
+                    scaler.scale(loss / cfg.gradient_accumulation_steps).backward()
+                else:
+                    (loss / cfg.gradient_accumulation_steps).backward()
             tokens_seen += ids.numel()
             micro_done += 1
             main_sum = main_sum + lm_loss.detach()
@@ -365,8 +491,8 @@ def train(
                         "counts": moe_stats.counts.detach().clone(),
                         "entropy": moe_stats.entropy.detach().clone(),
                         "dropped": moe_stats.dropped.detach().clone(),
-                        "aux": moe_stats.aux_loss.detach().clone() if moe_stats.aux_loss is not None else torch.zeros(()),
-                        "z": moe_stats.z_loss.detach().clone() if moe_stats.z_loss is not None else torch.zeros(()),
+                        "aux": moe_stats.aux_loss.detach().clone() if moe_stats.aux_loss is not None else moe_stats.counts.new_zeros(()),
+                        "z": moe_stats.z_loss.detach().clone() if moe_stats.z_loss is not None else moe_stats.counts.new_zeros(()),
                         "num_assignments": int(moe_stats.num_assignments),
                     }
                 else:
@@ -382,21 +508,43 @@ def train(
         if use_scaler:
             scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(train_module.parameters(), cfg.grad_clip_norm)
-            scaler.step(optimizer)   # no-op when non-finite grads were found
-            scaler.update()
-            skipped = not bool(torch.isfinite(grad_norm))
+            is_finite = bool(torch.isfinite(grad_norm))
+            spike = (
+                is_finite
+                and cfg.grad_spike_threshold is not None
+                and grad_norm_ema is not None
+                and global_step >= max(5, cfg.warmup_steps)
+                and float(grad_norm) > float(cfg.grad_spike_threshold) * grad_norm_ema
+            )
+            if spike:
+                skipped = True
+                optimizer.zero_grad(set_to_none=True)
+                scaler.update()
+            else:
+                scaler.step(optimizer)   # no-op when non-finite grads were found
+                scaler.update()
+                skipped = not is_finite
         else:
             grad_norm = torch.nn.utils.clip_grad_norm_(train_module.parameters(), cfg.grad_clip_norm)
-            if bool(torch.isfinite(grad_norm)):
+            is_finite = bool(torch.isfinite(grad_norm))
+            spike = (
+                is_finite
+                and cfg.grad_spike_threshold is not None
+                and grad_norm_ema is not None
+                and global_step >= max(5, cfg.warmup_steps)
+                and float(grad_norm) > float(cfg.grad_spike_threshold) * grad_norm_ema
+            )
+            if is_finite and not spike:
                 optimizer.step()
                 skipped = False
             else:
-                # Non-finite grads (bf16/fp32 path): refuse to poison the weights;
+                # Non-finite or spike grads: refuse to poison the weights;
                 # treat exactly like a GradScaler skip — LR schedule not advanced.
                 skipped = True
         if skipped:
+            reason = "gradient spike" if spike else "non-finite gradient norm"
             print(
-                f"[step {step}] non-finite gradient norm ({float(grad_norm)}); "
+                f"[step {step}] {reason} ({float(grad_norm)}); "
                 "optimizer step and LR schedule SKIPPED (weights unchanged)",
                 flush=True,
             )
@@ -408,7 +556,10 @@ def train(
                 "skipped": True,
             })
             continue
+        gn_val = float(grad_norm)
+        grad_norm_ema = gn_val if grad_norm_ema is None else (0.9 * grad_norm_ema + 0.1 * gn_val)
         scheduler.step()
+        core.update_moe_biases()
         global_step += 1
 
         if is_main and cfg.progress_log_seconds > 0 and (time.perf_counter() - last_progress_log) >= cfg.progress_log_seconds:
@@ -475,10 +626,11 @@ def train(
                             hidden, labels,
                             _head_out_proj_weight(core),
                             core.embed_tokens.embedding_weight,
+                            chunk_size=cfg.ce_chunk_size,
+                            softcap=core.config.final_logit_softcap,
                         )
-                        loss = total_loss / n_tok.clamp_min(1)
-                    tot += float(loss) * ids.numel()
-                    cnt += ids.numel()
+                    tot += float(total_loss.item())
+                    cnt += int(n_tok.item())
                 val_loss = tot / max(cnt, 1)
                 history.append({"step": step, "val_loss": val_loss})
                 print(f"[step {step}] val_loss={val_loss:.4f}")

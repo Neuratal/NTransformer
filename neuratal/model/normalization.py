@@ -30,6 +30,9 @@ import torch.nn.functional as F
 from torch import nn
 
 
+from neuratal.kernels.rmsnorm import triton_rmsnorm
+
+
 def _autocast_active(device: torch.device) -> bool:
     kind = "cuda" if device.type == "cuda" else device.type
     try:
@@ -53,6 +56,8 @@ class RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.size(-1) != self.hidden_size:
             raise ValueError(f"RMSNorm expected last dim {self.hidden_size}, got {x.size(-1)}")
+        if x.is_cuda and x.dtype in (torch.float32, torch.bfloat16, torch.float16):
+            return triton_rmsnorm(x, self.weight, self.eps)
         if (
             x.dtype == self.weight.dtype
             and x.dtype in (torch.float32, torch.bfloat16, torch.float16)

@@ -71,7 +71,7 @@ def chunked_cross_entropy(
         if training:
             # checkpointing recomputes logits in backward; peak memory == one chunk
             logits = torch.utils.checkpoint.checkpoint(
-                project_logits, h_chunk, output_projection, embedding_weight, use_reentrant=True
+                project_logits, h_chunk, output_projection, embedding_weight, use_reentrant=False
             )
         else:
             logits = project_logits(h_chunk, output_projection, embedding_weight)

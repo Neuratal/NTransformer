@@ -101,6 +101,8 @@ class MoEFFN(nn.Module):
         self.top_k = config.num_experts_per_token
         self.expert_hidden_dim = int(config.expert_hidden_dim)
         self.router_type = config.router_type
+        self.router_load_balancing = config.router_load_balancing
+        self.router_bias_update_rate = float(config.router_bias_update_rate)
         self.capacity_factor = config.capacity_factor
         self.min_capacity = int(config.min_capacity)
         self.router_aux_loss_coef = float(config.router_aux_loss_coef)
@@ -108,6 +110,15 @@ class MoEFFN(nn.Module):
 
         # No bias: bias shifts are not needed and keep the router auditable.
         self.router = nn.Linear(self.hidden_size, self.num_experts, bias=False)
+        if self.router_load_balancing == "aux_free":
+            self.register_buffer("expert_bias", torch.zeros(self.num_experts, dtype=torch.float32))
+        else:
+            self.register_buffer("expert_bias", None)
+        self._last_counts: Optional[torch.Tensor] = None
+        self._slice_num_experts: Optional[int] = None
+        self._slice_top_k: Optional[int] = None
+        self._slice_expert_hidden: Optional[int] = None
+        self._slice_shared_hidden: Optional[int] = None
         self.experts = nn.ModuleList(
             SwiGLU(config, intermediate_size=self.expert_hidden_dim)
             for _ in range(self.num_experts)
@@ -117,6 +128,16 @@ class MoEFFN(nn.Module):
             if config.shared_expert
             else None
         )
+
+    @torch.no_grad()
+    def update_expert_bias(self) -> None:
+        """DeepSeek-V3 auxiliary-loss-free bias update based on last step routing counts."""
+        if self.expert_bias is None or self._last_counts is None:
+            return
+        counts = self._last_counts.to(self.expert_bias.device, dtype=torch.float32)
+        mean_count = counts.mean()
+        self.expert_bias.add_(self.router_bias_update_rate * torch.sign(mean_count - counts))
+        self._last_counts = None
 
     # ------------------------------------------------------------------
     def forward(
@@ -174,6 +195,8 @@ class MoEFFN(nn.Module):
     ) -> tuple[torch.Tensor, MoEStats]:
         num_tokens = x.size(0)
         device = x.device
+        E_eff = self._slice_num_experts if self._slice_num_experts is not None else self.num_experts
+        k_eff = min(self._slice_top_k if self._slice_top_k is not None else self.top_k, E_eff)
         if num_tokens == 0:
             zeros = x.new_zeros((0, self.hidden_size))
             stats = MoEStats(
@@ -189,24 +212,76 @@ class MoEFFN(nn.Module):
             return zeros, stats
 
         # --- router (always fp32) ---
-        logits = F.linear(x.float(), self.router.weight.float())  # [N, E]
-        probs = torch.softmax(logits, dim=-1)
-        topk_weights, topk_indices = torch.topk(probs, self.top_k, dim=-1)
-        # Normalize the selected gates to sum to one.  Top-1 becomes exactly 1.
+        router_w = self.router.weight[:E_eff].float() if E_eff < self.num_experts else self.router.weight.float()
+        logits = F.linear(x.float(), router_w)  # [N, E_eff]
+        if self.router_type == "sigmoid_topk":
+            probs = torch.sigmoid(logits)
+        else:
+            probs = torch.softmax(logits, dim=-1)
+
+        if self.expert_bias is not None:
+            bias_w = self.expert_bias[:E_eff].float() if E_eff < self.num_experts else self.expert_bias.float()
+            choice_scores = probs + bias_w.unsqueeze(0)
+            _, topk_indices = torch.topk(choice_scores, k_eff, dim=-1)
+            topk_weights = torch.gather(probs, dim=-1, index=topk_indices)
+        else:
+            topk_weights, topk_indices = torch.topk(probs, k_eff, dim=-1)
+        # Normalize the selected gates to sum to one. Top-1 becomes exactly 1.
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+        # Single-token fast path (avoids bincount/argsort/host-sync during decode)
+        if num_tokens == 1 and self.capacity_factor is None:
+            idx_list = topk_indices[0].tolist()
+            w_row = topk_weights[0]
+            out = None
+            for k_i, e_idx in enumerate(idx_list):
+                e_out = self.experts[e_idx](x) * w_row[k_i].to(x.dtype)
+                out = e_out if out is None else (out + e_out)
+            if self.shared_expert is not None:
+                out = out + self.shared_expert(x)
+            counts_eff = x.new_zeros(E_eff, dtype=torch.float32)
+            counts_eff.scatter_add_(0, topk_indices[0], torch.ones(k_eff, device=device, dtype=torch.float32))
+            if self.training and self.expert_bias is not None and E_eff == self.num_experts:
+                self._last_counts = counts_eff.detach() if self._last_counts is None else (self._last_counts + counts_eff.detach())
+            mean_prob_eff = probs.mean(dim=0)
+            p_norm = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-9)
+            entropy = -(p_norm.clamp_min(1e-9).log() * p_norm).sum(dim=-1).mean()
+            aux_loss = None
+            z_loss = None
+            if compute_aux:
+                if self.router_load_balancing == "aux_free":
+                    aux_loss = x.new_zeros((), dtype=torch.float32)
+                else:
+                    aux_loss = self.router_aux_loss_coef * E_eff * ((counts_eff / max(1, k_eff)) * mean_prob_eff).sum()
+                z_loss = self.router_z_loss_coef * torch.logsumexp(logits, dim=-1).pow(2).mean()
+            counts_log = counts_eff if E_eff == self.num_experts else F.pad(counts_eff, (0, self.num_experts - E_eff))
+            probs_log = mean_prob_eff if E_eff == self.num_experts else F.pad(mean_prob_eff, (0, self.num_experts - E_eff))
+            stats = MoEStats(
+                counts=counts_log.detach(),
+                probs=probs_log.detach(),
+                entropy=entropy.detach(),
+                dropped=x.new_zeros((), dtype=torch.float32),
+                num_tokens=1,
+                num_assignments=k_eff,
+                aux_loss=aux_loss,
+                z_loss=z_loss,
+            )
+            return out, stats
 
         flat_indices = topk_indices.reshape(-1)          # [N * k]
         flat_weights = topk_weights.reshape(-1)          # [N * k]
         # --- dispatch: sort assignments by expert once ---
-        counts_i64 = torch.bincount(flat_indices, minlength=self.num_experts)  # int64
+        counts_i64 = torch.bincount(flat_indices, minlength=E_eff)  # int64
         counts = counts_i64.to(torch.float32)
+        if self.training and self.expert_bias is not None and E_eff == self.num_experts:
+            self._last_counts = counts.detach() if self._last_counts is None else (self._last_counts + counts.detach())
         order = torch.argsort(flat_indices, stable=True)
-        sorted_tokens = torch.div(order, self.top_k, rounding_mode="floor")
+        sorted_tokens = torch.div(order, k_eff, rounding_mode="floor")
         sorted_weights = flat_weights.index_select(0, order)
 
         offsets = counts_i64.cumsum(dim=0) - counts_i64
         offsets_list = offsets.tolist()  # one host sync, not one per expert
-        total_assignments = num_tokens * self.top_k
+        total_assignments = num_tokens * k_eff
         bounds = offsets_list + [total_assignments]
 
         keep = None
@@ -214,10 +289,10 @@ class MoEFFN(nn.Module):
             sorted_experts = flat_indices.index_select(0, order)
             capacity = max(
                 self.min_capacity,
-                int(math.ceil(self.capacity_factor * num_tokens * self.top_k / self.num_experts)),
+                int(math.ceil(self.capacity_factor * num_tokens * k_eff / E_eff)),
             )
             positions = torch.arange(
-                num_tokens * self.top_k, device=device, dtype=torch.long
+                total_assignments, device=device, dtype=torch.long
             ) - offsets.index_select(0, sorted_experts)
             keep = positions < capacity
         dropped = (
@@ -226,14 +301,11 @@ class MoEFFN(nn.Module):
             else (total_assignments - keep.sum()).to(torch.float32)
         )
 
-        # One gather of the routed tokens, one scatter-add at the end. This
-        # replaces E per-expert index_select + index_add rounds with a single
-        # gather and a single scatter (same byte volume, E-1 fewer kernel
-        # launches and no repeated random-access traffic into ``out``).
+        # One gather of the routed tokens, one scatter-add at the end.
         gathered = x.index_select(0, sorted_tokens)
         contrib_pieces: list[torch.Tensor] = []
         kept_token_pieces: list[torch.Tensor] = []
-        for expert_idx in range(self.num_experts):
+        for expert_idx in range(E_eff):
             start = bounds[expert_idx]
             end = bounds[expert_idx + 1]
             if end <= start:
@@ -265,21 +337,27 @@ class MoEFFN(nn.Module):
         assignments = counts.sum().clamp_min(1.0)
         f = counts / assignments
         mean_prob = probs.mean(dim=0)
-        entropy = -(probs.clamp_min(1e-9).log() * probs).sum(dim=-1).mean()
+        p_norm = probs if self.router_type == "topk" else (probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-9))
+        entropy = -(p_norm.clamp_min(1e-9).log() * p_norm).sum(dim=-1).mean()
 
         aux_loss = None
         z_loss = None
         if compute_aux:
-            aux_loss = self.router_aux_loss_coef * self.num_experts * (f * mean_prob).sum()
+            if self.router_load_balancing == "aux_free":
+                aux_loss = x.new_zeros((), dtype=torch.float32)
+            else:
+                aux_loss = self.router_aux_loss_coef * E_eff * (f * mean_prob).sum()
             z_loss = self.router_z_loss_coef * torch.logsumexp(logits, dim=-1).pow(2).mean()
 
+        counts_log = counts if E_eff == self.num_experts else F.pad(counts, (0, self.num_experts - E_eff))
+        probs_log = mean_prob if E_eff == self.num_experts else F.pad(mean_prob, (0, self.num_experts - E_eff))
         stats = MoEStats(
-            counts=counts.detach(),
-            probs=mean_prob.detach(),
+            counts=counts_log.detach(),
+            probs=probs_log.detach(),
             entropy=entropy.detach(),
             dropped=dropped.detach(),
             num_tokens=num_tokens,
-            num_assignments=num_tokens * self.top_k,
+            num_assignments=total_assignments,
             aux_loss=aux_loss,
             z_loss=z_loss,
         )
