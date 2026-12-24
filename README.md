@@ -163,6 +163,12 @@ python benchmarks/benchmark_perf_suite.py --out benchmarks/latest_results.json
 
 ---
 
+## First Model Trained with NTransformer (Honest Research Checkpoint)
+
+- **[Yuki Base — `Neuratal/yuki-nos1-205m-a10m-base` (Hugging Face)](https://huggingface.co/Neuratal/yuki-nos1-205m-a10m-base)** — our first from-scratch `205M-A10M` sparse MoE base model (`385K` steps, `6.31B` CC0/public-domain tokens, `20h 03m` on a single RTX 4060 Laptop, `2.75 GiB` VRAM, `64/64` active experts, `0` dropped tokens). Published openly under **CC0-1.0** with its full post-mortem & mistakes (`~10M` active params + `embedding_size=64` hit a hard ceiling for natural conversation). Next round: **bigger, Dense, and wiser.**
+
+---
+
 ## License
 
 Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Built by **Neuratal** (`neuratal.com`).
