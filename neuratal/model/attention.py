@@ -36,8 +36,60 @@ import torch.nn.functional as F
 from torch import nn
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.kv_decode import can_use_triton_kv_decode, triton_decode_attention
 from neuratal.model.normalization import RMSNorm
 from neuratal.model.positional import RotaryEmbedding
+
+_FLEX_ATTN_COMPILED = None
+_FLEX_SOFTCAP_MODS: dict[float, object] = {}
+_FLEX_CAUSAL_MASKS: dict[tuple[int, str], object] = {}
+
+
+def _try_flex_softcap_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    cap: float,
+    enable_gqa: bool,
+) -> torch.Tensor | None:
+    """Use compiled PyTorch FlexAttention for O(T) Flash-speed causal logit softcap."""
+    global _FLEX_ATTN_COMPILED
+    if not (
+        q.is_cuda
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.size(2) == k.size(2)
+        and q.size(2) >= 64
+        and q.size(-1) in (32, 64, 128)
+    ):
+        return None
+    try:
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    except Exception:
+        return None
+    if _FLEX_ATTN_COMPILED is None:
+        _FLEX_ATTN_COMPILED = torch.compile(flex_attention)
+    mod = _FLEX_SOFTCAP_MODS.get(cap)
+    if mod is None:
+        _cap = float(cap)
+
+        def _score_mod(score, b, h, q_idx, kv_idx):
+            return _cap * torch.tanh(score / _cap)
+
+        _FLEX_SOFTCAP_MODS[cap] = _score_mod
+        mod = _score_mod
+    T = q.size(2)
+    mkey = (T, str(q.device))
+    bm = _FLEX_CAUSAL_MASKS.get(mkey)
+    if bm is None:
+        def _causal(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        bm = create_block_mask(_causal, B=None, H=None, Q_LEN=T, KV_LEN=T, device=q.device)
+        if len(_FLEX_CAUSAL_MASKS) > 16:
+            _FLEX_CAUSAL_MASKS.clear()
+        _FLEX_CAUSAL_MASKS[mkey] = bm
+    return _FLEX_ATTN_COMPILED(q, k, v, score_mod=mod, block_mask=bm, enable_gqa=enable_gqa)
 
 
 def reference_attention(
@@ -166,10 +218,30 @@ class GQAAttention(nn.Module):
         if past_key_values is not None:
             if layer_idx is None:
                 raise ValueError("layer_idx is required when past_key_values is provided")
-            k, v = past_key_values.update(layer_idx, k, v)
-
-        kv_len = k.size(2)
-        attn_output = self._core_attention(q, k, v, kv_len)
+            if (
+                q_len == 1
+                and not self.training
+                and self.attention_implementation == "sdpa"
+                and hasattr(past_key_values, "write_only")
+                and can_use_triton_kv_decode(q)
+            ):
+                kv_len = past_key_values.write_only(layer_idx, k, v)
+                k_buf, v_buf, k_scales, v_scales = past_key_values.get_decode_buffers(layer_idx)
+                attn_output = triton_decode_attention(
+                    q, k_buf, v_buf,
+                    scaling=self.scaling,
+                    kv_len=kv_len,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                    softcap=self.attn_logit_softcap,
+                )
+            else:
+                k, v = past_key_values.update(layer_idx, k, v)
+                kv_len = k.size(2)
+                attn_output = self._core_attention(q, k, v, kv_len)
+        else:
+            kv_len = k.size(2)
+            attn_output = self._core_attention(q, k, v, kv_len)
 
         attn_output = attn_output.transpose(1, 2).reshape(batch_size, q_len, self.num_heads * self.head_dim)
         out = self.o_proj(attn_output)
@@ -192,10 +264,16 @@ class GQAAttention(nn.Module):
             )
 
         if self.attn_logit_softcap is not None:
+            cap = float(self.attn_logit_softcap)
+            if dropout_p == 0.0 and q_len == kv_len:
+                flex_out = _try_flex_softcap_attention(
+                    q, k, v, cap=cap, enable_gqa=(self.num_heads != self.num_kv_heads)
+                )
+                if flex_out is not None:
+                    return flex_out
             k_exp = k.repeat_interleave(self.num_query_groups, dim=1) if self.num_query_groups > 1 else k
             v_exp = v.repeat_interleave(self.num_query_groups, dim=1) if self.num_query_groups > 1 else v
             scores = torch.matmul(q.float(), k_exp.float().transpose(-2, -1)) * self.scaling
-            cap = float(self.attn_logit_softcap)
             scores = cap * torch.tanh(scores / cap)
             if q_len == kv_len and q_len > 1:
                 disallowed = torch.triu(

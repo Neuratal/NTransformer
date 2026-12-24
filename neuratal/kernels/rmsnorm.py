@@ -25,6 +25,7 @@ if _HAS_TRITON:
         stride_x_row, stride_y_row,
         N, D, eps,
         HAS_WEIGHT: tl.constexpr,
+        SAVE_RSTD: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         row = tl.program_id(0)
@@ -35,7 +36,8 @@ if _HAS_TRITON:
         x = tl.load(X_ptr + row * stride_x_row + cols, mask=mask, other=0.0).to(tl.float32)
         mean_sq = tl.sum(x * x, axis=0) / D
         rstd = tl.rsqrt(mean_sq + eps)
-        tl.store(RSTD_ptr + row, rstd)
+        if SAVE_RSTD:
+            tl.store(RSTD_ptr + row, rstd)
         if HAS_WEIGHT:
             w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
             y = x * rstd * w
@@ -48,6 +50,7 @@ if _HAS_TRITON:
         X_ptr, RES_ptr, W_ptr, Y_ptr, H_ptr, RSTD_ptr,
         stride_row,
         N, D, eps,
+        SAVE_RSTD: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         row = tl.program_id(0)
@@ -61,7 +64,8 @@ if _HAS_TRITON:
         tl.store(H_ptr + row * stride_row + cols, h, mask=mask)
         mean_sq = tl.sum(h * h, axis=0) / D
         rstd = tl.rsqrt(mean_sq + eps)
-        tl.store(RSTD_ptr + row, rstd)
+        if SAVE_RSTD:
+            tl.store(RSTD_ptr + row, rstd)
         w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         y = h * rstd * w
         tl.store(Y_ptr + row * stride_row + cols, y, mask=mask)
@@ -115,6 +119,7 @@ class _TritonRMSNormFn(torch.autograd.Function):
                 x_2d.stride(0), y.stride(0),
                 N, D, float(eps),
                 HAS_WEIGHT=True,
+                SAVE_RSTD=True,
                 BLOCK_D=BLOCK_D,
                 num_warps=num_warps,
             )
@@ -171,6 +176,7 @@ class _TritonFusedAddRMSNormFn(torch.autograd.Function):
                 x_2d, res_2d, weight, y, h, rstd,
                 x_2d.stride(0),
                 N, D, float(eps),
+                SAVE_RSTD=True,
                 BLOCK_D=BLOCK_D,
                 num_warps=num_warps,
             )
@@ -217,10 +223,57 @@ class _TritonFusedAddRMSNormFn(torch.autograd.Function):
         )
 
 
+def _rmsnorm_fwd_infer(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    orig_shape = x.shape
+    D = orig_shape[-1]
+    x_2d = x.reshape(-1, D) if x.is_contiguous() else x.contiguous().view(-1, D)
+    N = x_2d.size(0)
+    y = torch.empty_like(x_2d)
+    if N > 0:
+        BLOCK_D = triton.next_power_of_2(D)
+        num_warps = 4 if BLOCK_D <= 1024 else (8 if BLOCK_D <= 4096 else 16)
+        _rmsnorm_fwd_kernel[(N,)](
+            x_2d, weight, y, y,
+            x_2d.stride(0), y.stride(0),
+            N, D, float(eps),
+            HAS_WEIGHT=True,
+            SAVE_RSTD=False,
+            BLOCK_D=BLOCK_D,
+            num_warps=num_warps,
+        )
+    return y.view(orig_shape)
+
+
+def _fused_add_rmsnorm_fwd_infer(
+    x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    orig_shape = x.shape
+    D = orig_shape[-1]
+    x_2d = x.reshape(-1, D) if x.is_contiguous() else x.contiguous().view(-1, D)
+    res_2d = residual.reshape(-1, D) if residual.is_contiguous() else residual.contiguous().view(-1, D)
+    N = x_2d.size(0)
+    y = torch.empty_like(x_2d)
+    h = torch.empty_like(x_2d)
+    if N > 0:
+        BLOCK_D = triton.next_power_of_2(D)
+        num_warps = 4 if BLOCK_D <= 1024 else (8 if BLOCK_D <= 4096 else 16)
+        _fused_add_rmsnorm_fwd_kernel[(N,)](
+            x_2d, res_2d, weight, y, h, y,
+            x_2d.stride(0),
+            N, D, float(eps),
+            SAVE_RSTD=False,
+            BLOCK_D=BLOCK_D,
+            num_warps=num_warps,
+        )
+    return y.view(orig_shape), h.view(orig_shape)
+
+
 def triton_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
     """Fused RMSNorm via Triton on CUDA, falling back cleanly to PyTorch on CPU."""
     D = x.size(-1)
     if _HAS_TRITON and x.is_cuda and weight.is_cuda and 1 <= D <= _MAX_FUSED_D:
+        if not (torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad)):
+            return _rmsnorm_fwd_infer(x, weight, eps)
         return _TritonRMSNormFn.apply(x, weight, eps)
     dtype = x.dtype
     x32 = x.float()
@@ -241,6 +294,8 @@ def triton_fused_add_rmsnorm(
         and x.dtype == residual.dtype
         and 1 <= D <= _MAX_FUSED_D
     ):
+        if not (torch.is_grad_enabled() and (x.requires_grad or residual.requires_grad or weight.requires_grad)):
+            return _fused_add_rmsnorm_fwd_infer(x, residual, weight, eps)
         return _TritonFusedAddRMSNormFn.apply(x, residual, weight, eps)
     h = x + residual
     return triton_rmsnorm(h, weight, eps), h

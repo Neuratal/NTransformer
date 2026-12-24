@@ -116,6 +116,17 @@ class RotaryEmbedding(RotaryEmbeddingBase):
         # [1, 1, T, rotary_dim] for broadcasting over [batch, heads, T, rotary_dim]
         return cos.unsqueeze(0).unsqueeze(0), sin.unsqueeze(0).unsqueeze(0)
 
+    def _slice_range(self, start: int, length: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Zero-copy contiguous slice for sequential positions [start, start + length)."""
+        end = start + length
+        if start < 0 or end > self.max_position_embeddings:
+            raise ValueError(
+                f"positions [{start}, {end}) out of range for max_position_embeddings={self.max_position_embeddings}"
+            )
+        cos = self.cos_cached[start:end].unsqueeze(0).unsqueeze(0)
+        sin = self.sin_cached[start:end].unsqueeze(0).unsqueeze(0)
+        return cos, sin
+
     def _apply_rotation(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
         r = self.rotary_dim
         x_rot, x_pass = x[..., :r], x[..., r:]

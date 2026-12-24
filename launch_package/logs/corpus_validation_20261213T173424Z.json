@@ -1,0 +1,18 @@
+{
+  "corpus_path": "/home/justerdem14/Masa\u00fcst\u00fc/Neuratal A\u0130/Team N/Projects/NTokenizer/data/main/clean/train",
+  "total_files": 9706,
+  "total_bytes": 924997007,
+  "total_bytes_gib": 0.861,
+  "estimated_tokens": 231249251,
+  "estimated_tokens_b": 0.23,
+  "line_count": 11419149,
+  "empty_lines": 44,
+  "sampled_lines": 200,
+  "dup_lines": 0,
+  "script_distribution": {
+    "Arabic": 42,
+    "ASCII": 158
+  },
+  "target_tokens": 9160000000,
+  "target_coverage_x": 0.03
+}

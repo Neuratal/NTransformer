@@ -24,6 +24,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.rmsnorm import triton_fused_add_rmsnorm
 from neuratal.model.block import NeuratalBlock
 from neuratal.model.cache import KVCache, create_cache
 from neuratal.model.embeddings import FactorizedEmbedding
@@ -142,13 +143,32 @@ class NeuratalModel(nn.Module):
         v0: Optional[torch.Tensor] = None
         stats: list[MoEStats] = []
         cos_t, sin_t = rotary_cos_sin if rotary_cos_sin is not None else (None, None)
+        if not use_ckpt:
+            n_ckpt_layers = 0
+        elif cfg.num_checkpointed_layers is not None:
+            n_ckpt_layers = min(len(active_indices), int(cfg.num_checkpointed_layers))
+        elif cfg.checkpoint_ratio is not None:
+            n_ckpt_layers = min(len(active_indices), max(0, round(len(active_indices) * float(cfg.checkpoint_ratio))))
+        else:
+            n_ckpt_layers = len(active_indices)
 
-        for idx in active_indices:
+        can_fuse_cross = (
+            n_streams == 1
+            and n_ckpt_layers == 0
+            and hidden.is_cuda
+            and hidden.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and float(cfg.hidden_dropout) == 0.0
+            and len(active_indices) > 0
+        )
+        pending_delta: Optional[torch.Tensor] = None
+
+        for layer_pos, idx in enumerate(active_indices):
             layer = self.layers[idx]
             want_v0 = use_vres and (idx == first_gqa_idx)
             pass_v0 = v0 if (use_vres and idx > first_gqa_idx) else None
+            layer_use_ckpt = layer_pos < n_ckpt_layers
 
-            if use_ckpt:
+            if layer_use_ckpt:
                 if layer.is_moe and return_aux:
                     captured: list[MoEStats] = []
 
@@ -207,23 +227,44 @@ class NeuratalModel(nn.Module):
                     rotary_cos_sin=rotary_cos_sin,
                     v0=pass_v0,
                     return_v0=want_v0,
+                    residual_delta=pending_delta,
+                    return_residual_delta=can_fuse_cross,
                 )
-                if return_aux and want_v0:
-                    hidden, layer_stats, v0 = res
-                    if layer_stats is not None:
-                        stats.append(layer_stats)
-                elif return_aux:
-                    hidden, layer_stats = res
-                    if layer_stats is not None:
-                        stats.append(layer_stats)
-                elif want_v0:
-                    hidden, v0 = res
+                if can_fuse_cross:
+                    if return_aux and want_v0:
+                        hidden, pending_delta, layer_stats, v0 = res
+                        if layer_stats is not None:
+                            stats.append(layer_stats)
+                    elif return_aux:
+                        hidden, pending_delta, layer_stats = res
+                        if layer_stats is not None:
+                            stats.append(layer_stats)
+                    elif want_v0:
+                        hidden, pending_delta, v0 = res
+                    else:
+                        hidden, pending_delta = res
                 else:
-                    hidden = res
+                    if return_aux and want_v0:
+                        hidden, layer_stats, v0 = res
+                        if layer_stats is not None:
+                            stats.append(layer_stats)
+                    elif return_aux:
+                        hidden, layer_stats = res
+                        if layer_stats is not None:
+                            stats.append(layer_stats)
+                    elif want_v0:
+                        hidden, v0 = res
+                    else:
+                        hidden = res
 
         if n_streams > 1:
             hidden = hidden.mean(dim=-2)
-        hidden = self.final_norm(hidden)
+        if pending_delta is not None:
+            hidden, _ = triton_fused_add_rmsnorm(
+                pending_delta, hidden, self.final_norm.weight, self.final_norm.eps
+            )
+        else:
+            hidden = self.final_norm(hidden)
         return hidden, stats
 
     def _encode(
@@ -235,14 +276,18 @@ class NeuratalModel(nn.Module):
     ):
         """ids -> embeddings -> blocks -> final RMSNorm (pre-head)."""
         seq_len = input_ids.size(1)
-        positions = torch.arange(0, seq_len, device=input_ids.device)
         rotary_cos_sin = (
-            self.rotary_emb._slice(positions)
+            self.rotary_emb._slice_range(0, seq_len)
             if self.config.attention_type != "gated_delta"
             else None
         )
         hidden = self.embed_tokens(input_ids)
         use_ckpt = self.config.gradient_checkpointing and torch.is_grad_enabled() and token_mask is None
+        positions = (
+            None
+            if (self.config.attention_type == "gqa" and not use_ckpt)
+            else torch.arange(0, seq_len, device=input_ids.device)
+        )
         hidden, stats = self._run_layers(
             hidden, positions, rotary_cos_sin,
             past_key_values=None, token_mask=token_mask,
@@ -367,9 +412,8 @@ class NeuratalModel(nn.Module):
                 f"sequence would exceed max_position_embeddings: past={past_length}, "
                 f"new tokens={seq_len}, max_position_embeddings={cfg.max_position_embeddings}"
             )
-        positions = torch.arange(past_length, past_length + seq_len, device=input_ids.device)
         rotary_cos_sin = (
-            self.rotary_emb._slice(positions)
+            self.rotary_emb._slice_range(past_length, seq_len)
             if cfg.attention_type != "gated_delta"
             else None
         )
@@ -377,6 +421,11 @@ class NeuratalModel(nn.Module):
         hidden = self.embed_tokens(input_ids)
         use_ckpt = (self.config.gradient_checkpointing and torch.is_grad_enabled()
                     and past_key_values is None)
+        positions = (
+            None
+            if (cfg.attention_type == "gqa" and not use_ckpt)
+            else torch.arange(past_length, past_length + seq_len, device=input_ids.device)
+        )
         hidden, _ = self._run_layers(
             hidden, positions, rotary_cos_sin,
             past_key_values=past_key_values, token_mask=None,

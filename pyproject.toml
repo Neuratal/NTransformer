@@ -5,12 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "neuratal-transformer"
 version = "2.0.0"
-description = "Neuratal NTransformer: an independently developed, PyTorch-based, decoder-only Transformer architecture and training framework (GQA, RoPE, SwiGLU, KV cache, NTokenizer v0.3-polished compatible)."
+description = "Neuratal NTransformer v2.0.0: fast, transparent PyTorch decoder-only Transformer & training engine with custom Triton kernels (Cut Cross-Entropy, Int8AdamW, Persistent Grouped-GEMM MoE, GQA, RoPE, SwiGLU, Gated DeltaNet, mHC) built to train seriously on a single 8 GB GPU."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 authors = [{ name = "Neuratal Transformer Contributors" }]
-keywords = ["transformer", "pytorch", "llm", "language-model", "decoder-only", "neural-network", "deep-learning", "tokenizer", "gqa", "rope", "swiglu", "kv-cache", "machine-learning", "neuratal", "ntransformer"]
+keywords = [
+    "transformer", "pytorch", "llm", "llm-training", "language-model",
+    "decoder-only", "triton", "triton-kernels", "cut-cross-entropy",
+    "int8-adamw", "muon", "moe", "mixture-of-experts", "grouped-gemm",
+    "gated-deltanet", "mhc", "llama", "gqa", "rope", "swiglu", "rmsnorm",
+    "kv-cache", "flash-attention", "flex-attention", "8gb-vram",
+    "tokenizer", "ntokenizer", "open-source", "neuratal", "ntransformer",
+]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",

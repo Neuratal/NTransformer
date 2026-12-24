@@ -95,6 +95,35 @@ def train_validation_split(dataset: TokenDataset, val_fraction: float = 0.05) ->
     return train, val
 
 
+class MemmapTokenDataset(Dataset):
+    """Zero-copy memory-mapped binary token corpus (uint16/uint32/int32/int64).
+
+    Allows training on multi-gigabyte pre-tokenized corpora on memory-constrained
+    laptops without loading the entire dataset into RAM.
+    """
+
+    def __init__(self, path: str, sequence_length: int, dtype: str = "uint32"):
+        import numpy as np
+
+        if sequence_length < 2:
+            raise ValueError(f"sequence_length must be >= 2, got {sequence_length}")
+        self._arr = np.memmap(path, dtype=np.dtype(dtype), mode="r")
+        self.sequence_length = sequence_length
+        self.num_sequences = (len(self._arr) - 1) // sequence_length
+        if self.num_sequences < 1:
+            raise ValueError("memmap corpus too small for a single sequence")
+
+    def __len__(self) -> int:
+        return self.num_sequences
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        if idx >= self.num_sequences:
+            raise IndexError(idx)
+        start = idx * self.sequence_length
+        block = torch.from_numpy(self._arr[start : start + self.sequence_length + 1].astype("int64"))
+        return {"input_ids": block[:-1], "labels": block[1:]}
+
+
 def collate(batch: Sequence[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor]:
     return {
         "input_ids": torch.stack([b["input_ids"] for b in batch]),

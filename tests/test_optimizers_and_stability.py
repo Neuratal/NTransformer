@@ -121,9 +121,11 @@ def test_gradient_checkpointing_reduces_cuda_peak_memory(tmp_path):
             gradient_checkpointing=ckpt,
         )
         m = NeuratalModel(cfg).to("cuda")
-        ds = SyntheticTokenDataset(4, 256, vocab_size=2048, seed=0)
+        # B=4, T=512 ensures activations exceed the optimizer-state floor even
+        # with zero-logit CCE, grouped MoE, and cross-block residual fusion.
+        ds = SyntheticTokenDataset(8, 512, vocab_size=2048, seed=0)
         tc = TrainConfig(
-            batch_size=2, sequence_length=256, learning_rate=1e-4, warmup_steps=1,
+            batch_size=4, sequence_length=512, learning_rate=1e-4, warmup_steps=1,
             gradient_accumulation_steps=1, precision="bfloat16",
             eval_every_steps=999, log_every_steps=999, checkpoint_every_steps=999,
             max_steps=2, out_dir=str(tmp_path / f"ckpt_{ckpt}"), device="cuda",
@@ -165,3 +167,65 @@ def test_grad_spike_guard_skips_spike(monkeypatch, tmp_path):
     )
     _, history = train(model, ds, None, tc)
     assert any(h.get("skipped") for h in history)
+
+
+@pytest.mark.parametrize("opt_name", ["muon", "adamw_int8"])
+def test_cuda_optimizers_finite_and_converge(tmp_path, opt_name):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(0)
+    cfg = NeuratalConfig(
+        vocab_size=256, hidden_size=64, num_hidden_layers=4,
+        num_attention_heads=4, num_key_value_heads=2, intermediate_size=128,
+        embedding_size=32, max_position_embeddings=64,
+        attention_type="hybrid", hybrid_gdn_ratio=3,
+        num_residual_streams=4, mhc_sinkhorn_iters=10,
+        qk_norm=True, use_value_residual=True,
+        attn_logit_softcap=50.0, final_logit_softcap=30.0,
+    )
+    model = NeuratalModel(cfg).to("cuda")
+    pattern = torch.arange(32).repeat(16)
+    ds = TokenDataset(pattern, sequence_length=32)
+    tc = TrainConfig(
+        batch_size=2, sequence_length=32, learning_rate=2e-3, warmup_steps=1,
+        gradient_accumulation_steps=1, precision="bfloat16",
+        optimizer=opt_name, eval_every_steps=999, log_every_steps=2,
+        checkpoint_every_steps=999, max_steps=6, out_dir=str(tmp_path / opt_name),
+        device="cuda",
+    )
+    trained, history = train(model, ds, None, tc)
+    assert not any(h.get("skipped") for h in history)
+    losses = [h["main_loss"] for h in history if "main_loss" in h]
+    assert len(losses) >= 2 and losses[-1] < losses[0]
+    for p in trained.parameters():
+        assert torch.isfinite(p).all()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_int8_adamw_fused_grad_scale_matches_foreach_clip(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from neuratal.training.engine import fast_clip_grad_norm_
+
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    torch.manual_seed(42)
+    p_ref = torch.nn.Parameter(torch.randn(512, 256, device=device, dtype=dtype))
+    p_fused = torch.nn.Parameter(p_ref.detach().clone())
+    g_raw = torch.randn_like(p_ref) * 8.0
+
+    opt_ref = Int8AdamW([p_ref], lr=1e-3, weight_decay=0.1)
+    opt_fused = Int8AdamW([p_fused], lr=1e-3, weight_decay=0.1)
+
+    for _ in range(3):
+        p_ref.grad = g_raw.clone()
+        p_fused.grad = g_raw.clone()
+        fast_clip_grad_norm_([p_ref], 1.0)
+        opt_ref.step()
+
+        _, gn_val = fast_clip_grad_norm_([p_fused], 1.0, return_float=True, apply_scale=False)
+        scale = min(1.0, 1.0 / (gn_val + 1e-6))
+        opt_fused.step(grad_scale=scale)
+
+    max_diff = (p_ref.float() - p_fused.float()).abs().max().item()
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-6
+    assert max_diff < tol, f"grad_scale fusion diverged: max_diff={max_diff}"

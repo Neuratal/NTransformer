@@ -15,6 +15,28 @@ import torch.nn.functional as F
 from torch import nn
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.gdn_chunk import (
+    can_use_triton_gdn_decode,
+    triton_gdn_chunk_scan,
+    triton_gdn_decode_step,
+)
+from neuratal.kernels.rmsnorm import triton_rmsnorm
+
+_GDN_MASK_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_chunk_masks(C: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = (C, str(device))
+    cached = _GDN_MASK_CACHE.get(key)
+    if cached is None:
+        eye = torch.eye(C, device=device, dtype=torch.float32)
+        tril = torch.tril(torch.ones(C, C, device=device, dtype=torch.bool), diagonal=0)
+        strict_tril = torch.tril(torch.ones(C, C, device=device, dtype=torch.bool), diagonal=-1)
+        cached = (eye, tril, strict_tril)
+        if len(_GDN_MASK_CACHE) > 16:
+            _GDN_MASK_CACHE.clear()
+        _GDN_MASK_CACHE[key] = cached
+    return cached
 
 
 class DeltaNetCache:
@@ -127,21 +149,29 @@ def _wy_chunkwise_delta_rule(
     ac = alpha.permute(0, 2, 1).reshape(B, H, nc, C)
     bc = beta.permute(0, 2, 1).reshape(B, H, nc, C)
 
-    # Cumulative log-decay g[t] <= 0 inside each chunk
-    log_a = torch.log(ac.clamp_min(1e-6))
+    # Cumulative log-decay g[t] <= 0 inside each chunk (always fp32 for exact decay)
+    log_a = torch.log(ac.float().clamp_min(1e-6))
     g = torch.cumsum(log_a, dim=-1)  # [B, H, nc, C]
 
-    eye = torch.eye(C, device=q.device, dtype=torch.float32)
-    tril_mask = torch.tril(torch.ones(C, C, device=q.device, dtype=torch.bool), diagonal=0)
-    strict_tril_mask = torch.tril(torch.ones(C, C, device=q.device, dtype=torch.bool), diagonal=-1)
+    eye, tril_mask, strict_tril_mask = _get_chunk_masks(C, q.device)
 
     # g_i - g_j <= 0 for i >= j; mask upper triangle BEFORE exp to prevent Inf/NaN
     g_diff = g.unsqueeze(-1) - g.unsqueeze(-2)  # [B, H, nc, C, C]
     lower_decay = torch.exp(g_diff.masked_fill(~tril_mask, -1e4)) * tril_mask
     strict_decay = torch.exp(g_diff.masked_fill(~strict_tril_mask, -1e4)) * strict_tril_mask
 
-    kk = torch.matmul(kc, kc.transpose(-1, -2))  # [B, H, nc, C, C]
-    A = (bc.unsqueeze(-1) * kk) * strict_decay
+    # Use bf16/fp16 Tensor Cores for chunk-internal GEMMs when running under CUDA autocast
+    scan_dtype = (
+        torch.get_autocast_dtype("cuda")
+        if (q.is_cuda and torch.is_autocast_enabled("cuda"))
+        else q.dtype
+    )
+    use_low = q.is_cuda and scan_dtype in (torch.bfloat16, torch.float16)
+
+    kc_m = kc.to(scan_dtype) if use_low else kc.float()
+    qc_m = qc.to(scan_dtype) if use_low else qc.float()
+    kk = torch.matmul(kc_m, kc_m.transpose(-1, -2)).float()  # [B, H, nc, C, C]
+    A = (bc.float().unsqueeze(-1) * kk) * strict_decay
     I_plus_A = eye + A
     # Unit lower-triangular inverse T = (I + A)^{-1} for all chunks & heads in one batched call
     T_mat = torch.linalg.solve_triangular(
@@ -152,33 +182,56 @@ def _wy_chunkwise_delta_rule(
     )
 
     exp_g = torch.exp(g)  # [B, H, nc, C]
-    W = torch.matmul(T_mat, kc * (bc * exp_g).unsqueeze(-1))          # [B, H, nc, C, d]
-    V_raw = torch.matmul(T_mat, vc * bc.unsqueeze(-1))                # [B, H, nc, C, d]
+    g_last = g[..., -1:]  # [B, H, nc, 1]
+    exp_g_last = torch.exp(g_last).squeeze(-1)  # [B, H, nc]
 
-    qk_decay = torch.matmul(qc, kc.transpose(-1, -2)) * lower_decay   # [B, H, nc, C, C]
-    g_last = g[..., -1:]                                              # [B, H, nc, 1]
-    exp_g_last = torch.exp(g_last).unsqueeze(-1)                      # [B, H, nc, 1, 1]
-    k_scaled = kc * torch.exp((g_last - g).clamp(max=0.0)).unsqueeze(-1)
-    q_scaled = qc * exp_g.unsqueeze(-1)
+    if use_low:
+        T_low = T_mat.to(scan_dtype)
+        W = torch.matmul(T_low, (kc.float() * (bc.float() * exp_g).unsqueeze(-1)).to(scan_dtype))
+        V_raw = torch.matmul(T_low, (vc.float() * bc.float().unsqueeze(-1)).to(scan_dtype))
+        qk_decay = (torch.matmul(qc_m, kc_m.transpose(-1, -2)).float() * lower_decay).to(scan_dtype)
+        k_scaled = (kc.float() * torch.exp((g_last - g).clamp(max=0.0)).unsqueeze(-1)).to(scan_dtype)
+        q_scaled = (qc.float() * exp_g.unsqueeze(-1)).to(scan_dtype)
+    else:
+        W = torch.matmul(T_mat, kc.float() * (bc.float() * exp_g).unsqueeze(-1))
+        V_raw = torch.matmul(T_mat, vc.float() * bc.float().unsqueeze(-1))
+        qk_decay = torch.matmul(qc.float(), kc.float().transpose(-1, -2)) * lower_decay
+        k_scaled = kc.float() * torch.exp((g_last - g).clamp(max=0.0)).unsqueeze(-1)
+        q_scaled = qc.float() * exp_g.unsqueeze(-1)
+
+    # Permute to contiguous [nc, B*H, C, d] layout for zero-copy chunk scan
+    BH = B * H
+    W_nc = W.permute(2, 0, 1, 3, 4).reshape(nc, BH, C, d)
+    V_nc = V_raw.permute(2, 0, 1, 3, 4).reshape(nc, BH, C, d)
+    QS_nc = q_scaled.permute(2, 0, 1, 3, 4).reshape(nc, BH, C, d)
+    KS_nc = k_scaled.permute(2, 0, 1, 3, 4).reshape(nc, BH, C, d)
+    QKD_nc = qk_decay.permute(2, 0, 1, 3, 4).reshape(nc, BH, C, C)
+    EXPG_nc = exp_g_last.permute(2, 0, 1).reshape(nc, BH)
+    S0_bh = state.reshape(BH, d, d)
+
+    fused = triton_gdn_chunk_scan(W_nc, V_nc, QS_nc, KS_nc, QKD_nc, EXPG_nc, S0_bh)
+    if fused is not None:
+        out_nc, S_bh = fused
+        S = S_bh.reshape(B, H, d, d)
+        out = out_nc.reshape(nc, B, H, C, d).permute(1, 0, 3, 2, 4).reshape(B, T_pad, H, d)[:, :T, :, :].contiguous()
+        return out, S
 
     out_chunks = []
-    S = state
+    S = S0_bh.float()
     for c_idx in range(nc):
-        W_c = W[:, :, c_idx]                     # [B, H, C, d]
-        V_c = V_raw[:, :, c_idx]                 # [B, H, C, d]
-        q_s = q_scaled[:, :, c_idx]              # [B, H, C, d]
-        k_s = k_scaled[:, :, c_idx]              # [B, H, C, d]
-        qk_c = qk_decay[:, :, c_idx]             # [B, H, C, C]
-
-        S_t = S.transpose(-1, -2)                # [B, H, d, d]
-        U_c = V_c - torch.matmul(W_c, S_t)       # [B, H, C, d]
-        o_c = torch.matmul(q_s, S_t) + torch.matmul(qk_c, U_c)
+        W_c = W_nc[c_idx].float()
+        V_c = V_nc[c_idx].float()
+        q_s = QS_nc[c_idx].float()
+        k_s = KS_nc[c_idx].float()
+        qk_c = QKD_nc[c_idx].float()
+        S_t = S.transpose(-1, -2)
+        U_c = V_c - torch.bmm(W_c, S_t)
+        o_c = torch.bmm(q_s, S_t) + torch.bmm(qk_c, U_c)
         out_chunks.append(o_c)
-        S = S * exp_g_last[:, :, c_idx] + torch.matmul(U_c.transpose(-1, -2), k_s)
+        S = S * EXPG_nc[c_idx].unsqueeze(-1).unsqueeze(-1) + torch.bmm(U_c.transpose(-1, -2), k_s)
 
-    out = torch.cat(out_chunks, dim=2)           # [B, H, T_pad, d]
-    out = out[:, :, :T, :].permute(0, 2, 1, 3).contiguous()
-    return out, S
+    out = torch.stack(out_chunks, dim=0).reshape(nc, B, H, C, d).permute(1, 0, 3, 2, 4).reshape(B, T_pad, H, d)[:, :T, :, :].contiguous()
+    return out, S.reshape(B, H, d, d)
 
 
 class GatedDeltaNetAttention(nn.Module):
@@ -221,14 +274,13 @@ class GatedDeltaNetAttention(nn.Module):
             raise ValueError(f"expected hidden size {self.hidden_size}, got {hidden_states.size(-1)}")
         batch, seq_len, _ = hidden_states.shape
         x = hidden_states
-        xf = x.float()
 
-        q = F.normalize(F.linear(xf, self.q_proj.weight.float()).view(batch, seq_len, self.num_heads, self.head_dim), dim=-1)
-        k = F.normalize(F.linear(xf, self.k_proj.weight.float()).view(batch, seq_len, self.num_heads, self.head_dim), dim=-1)
-        v = F.linear(xf, self.v_proj.weight.float()).view(batch, seq_len, self.num_heads, self.head_dim)
-        alpha = torch.sigmoid(F.linear(xf, self.alpha_proj.weight.float(), self.alpha_proj.bias.float()))
-        beta = torch.sigmoid(F.linear(xf, self.beta_proj.weight.float(), self.beta_proj.bias.float()))
-        z = F.silu(F.linear(xf, self.gate_proj.weight.float())).view(batch, seq_len, self.num_heads, self.head_dim)
+        q_raw = self.q_proj(x).view(batch, seq_len, self.num_heads, self.head_dim)
+        k_raw = self.k_proj(x).view(batch, seq_len, self.num_heads, self.head_dim)
+        v_raw = self.v_proj(x).view(batch, seq_len, self.num_heads, self.head_dim)
+        alpha_raw = self.alpha_proj(x)
+        beta_raw = self.beta_proj(x)
+        gate_raw = self.gate_proj(x).view(batch, seq_len, self.num_heads, self.head_dim)
 
         d = self.head_dim
         if past_key_values is not None:
@@ -250,6 +302,28 @@ class GatedDeltaNetAttention(nn.Module):
         else:
             state = torch.zeros(batch, self.num_heads, d, d, device=x.device, dtype=torch.float32)
 
+        if (
+            seq_len == 1
+            and not self.training
+            and not torch.is_grad_enabled()
+            and can_use_triton_gdn_decode(q_raw)
+        ):
+            out_flat = triton_gdn_decode_step(
+                q_raw, k_raw, v_raw,
+                alpha_raw, beta_raw, gate_raw,
+                self.out_norm.weight, state, self.out_norm.eps,
+            )
+            if past_key_values is not None:
+                past_key_values.mark_pending(1)
+            return self.o_proj(out_flat).to(x.dtype)
+
+        alpha = torch.sigmoid(alpha_raw.float())
+        beta = torch.sigmoid(beta_raw.float())
+        z = F.silu(gate_raw)
+        q = F.normalize(q_raw.float(), dim=-1)
+        k = F.normalize(k_raw.float(), dim=-1)
+        v = v_raw.float()
+
         if seq_len == 1:
             o, state = self._forward_sequential(q, k, v, alpha, beta, state)
         else:
@@ -260,8 +334,8 @@ class GatedDeltaNetAttention(nn.Module):
             past_key_values.mark_pending(seq_len)
 
         o = self.out_norm(o.to(x.dtype))
-        o = (o * z.to(x.dtype)).reshape(batch, seq_len, self.num_heads * self.head_dim)
-        return F.linear(o.float(), self.o_proj.weight.float()).to(x.dtype)
+        o = (o * z.to(o.dtype)).reshape(batch, seq_len, self.num_heads * self.head_dim)
+        return self.o_proj(o).to(x.dtype)
 
     def extra_repr(self) -> str:
         return (f"hidden_size={self.hidden_size}, num_heads={self.num_heads}, "
@@ -278,6 +352,9 @@ class RMSNorm2d(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        fused = triton_rmsnorm(x, self.weight, self.eps)
+        if fused is not None:
+            return fused
         dtype = x.dtype
         x32 = x.float()
         rms = x32.pow(2).mean(dim=-1, keepdim=True)

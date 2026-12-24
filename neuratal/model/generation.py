@@ -115,31 +115,41 @@ def generate(
         finished = torch.zeros(batch_size, dtype=torch.bool, device=input_ids.device)
         rep_pen = float(repetition_penalty)
 
+        fast_greedy = (not do_sample) and (rep_pen == 1.0)
         for step in range(max_new_tokens):
             if cache is not None:
                 step_ids = generated[:, :cur_len] if step == 0 else generated[:, cur_len - 1 : cur_len]
                 out = model(step_ids, past_key_values=cache, last_position_only=True)
             else:
                 out = model(generated[:, :cur_len], last_position_only=True)
-            next_logits = out.logits[:, -1, :].float()
-            if rep_pen != 1.0:
-                next_logits = _apply_repetition_penalty(next_logits, generated[:, :cur_len], rep_pen)
-
-            next_tokens = _select_next(
-                next_logits, do_sample=do_sample, temperature=temperature,
-                top_k=top_k, top_p=top_p, min_p=min_p,
-                generator=generator, device=input_ids.device,
-            )
+            last_logits = out.logits[:, -1, :]
+            if fast_greedy:
+                next_tokens = last_logits.argmax(dim=-1)
+            else:
+                next_logits = last_logits.float()
+                if rep_pen != 1.0:
+                    next_logits = _apply_repetition_penalty(next_logits, generated[:, :cur_len], rep_pen)
+                next_tokens = _select_next(
+                    next_logits, do_sample=do_sample, temperature=temperature,
+                    top_k=top_k, top_p=top_p, min_p=min_p,
+                    generator=generator, device=input_ids.device,
+                )
 
             if eos_token_id is not None:
-                next_tokens = torch.where(
-                    finished, torch.full_like(next_tokens, fill_id), next_tokens
-                )
-                generated[:, cur_len] = next_tokens
-                cur_len += 1
-                finished = finished | (next_tokens == eos_token_id)
-                if bool(finished.all()):
-                    break
+                if batch_size == 1:
+                    generated[:, cur_len] = next_tokens
+                    cur_len += 1
+                    if int(next_tokens.item()) == eos_token_id:
+                        break
+                else:
+                    next_tokens = torch.where(
+                        finished, torch.full_like(next_tokens, fill_id), next_tokens
+                    )
+                    generated[:, cur_len] = next_tokens
+                    cur_len += 1
+                    finished = finished | (next_tokens == eos_token_id)
+                    if bool(finished.all()):
+                        break
             else:
                 generated[:, cur_len] = next_tokens
                 cur_len += 1

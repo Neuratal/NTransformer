@@ -14,11 +14,16 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from neuratal.kernels.mhc_fused import triton_mhc_post, triton_mhc_pre
+from neuratal.kernels.sinkhorn import triton_sinkhorn_knopp
 from neuratal.model.normalization import RMSNorm
 
 
 def sinkhorn_knopp(logits: torch.Tensor, iters: int = 10) -> torch.Tensor:
     """Project ``[..., n, n]`` onto the Birkhoff polytope via log-domain Sinkhorn-Knopp."""
+    fused = triton_sinkhorn_knopp(logits, iters=iters)
+    if fused is not None:
+        return fused
     log_p = logits.float()
     for _ in range(iters):
         log_p = log_p - torch.logsumexp(log_p, dim=-1, keepdim=True)
@@ -65,7 +70,10 @@ class MHCSublayer(nn.Module):
     def pre(self, streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Mix ``streams [B, T, n, D]`` into sublayer input ``[B, T, D]`` and return ``(sub_in, h_post, h_res)``."""
         h_pre, h_post, h_res = self._compute_coeffs(streams)
-        sub_in = (streams.float() * h_pre.unsqueeze(-1)).sum(dim=-2).to(streams.dtype)
+        fused = triton_mhc_pre(streams, h_pre)
+        if fused is not None:
+            return fused, h_post, h_res
+        sub_in = torch.matmul(h_pre.to(streams.dtype).unsqueeze(-2), streams).squeeze(-2)
         return sub_in, h_post, h_res
 
     def post(
@@ -76,6 +84,10 @@ class MHCSublayer(nn.Module):
         h_res: torch.Tensor,
     ) -> torch.Tensor:
         """Mix residual streams via ``h_res`` and scatter ``sub_out`` back via ``h_post``."""
-        mixed = torch.einsum("btij,btjd->btid", h_res, streams.float())
-        added = h_post.unsqueeze(-1) * sub_out.float().unsqueeze(-2)
-        return (mixed + added).to(streams.dtype)
+        fused = triton_mhc_post(streams, sub_out, h_post, h_res)
+        if fused is not None:
+            return fused
+        dt = streams.dtype
+        mixed = torch.matmul(h_res.to(dt), streams)
+        added = h_post.to(dt).unsqueeze(-1) * sub_out.to(dt).unsqueeze(-2)
+        return mixed + added

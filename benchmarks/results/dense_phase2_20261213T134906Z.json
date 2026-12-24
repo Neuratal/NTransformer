@@ -1,0 +1,211 @@
+{
+  "timestamp_utc": "2026-12-13T13:46:11Z",
+  "hardware": {
+    "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "total_vram_gib": 7.625,
+    "torch": "2.15.0+cu132",
+    "cuda": "13.2"
+  },
+  "protocol": {
+    "batch_size": 8,
+    "seq_len": 512,
+    "grad_accum": 1,
+    "tokens_per_step": 4096,
+    "optimizer": "adamw_int8",
+    "precision": "bfloat16",
+    "gradient_checkpointing": false,
+    "timed_steps_per_run": 50,
+    "runs": 3,
+    "vram_limit_gib": 6.8
+  },
+  "configs": {
+    "dense_75m": {
+      "name": "dense_75m",
+      "label": "Dense 75M (preset)",
+      "total_params": 77088896,
+      "batch_size": 8,
+      "seq_len": 512,
+      "grad_accum": 1,
+      "tokens_per_step": 4096,
+      "optimizer": "adamw_int8",
+      "precision": "bfloat16",
+      "gradient_checkpointing": false,
+      "timed_steps": 50,
+      "runs": 3,
+      "total_timed_steps": 150,
+      "step_ms": {
+        "min": 22.72,
+        "med": 23.38,
+        "max": 23.97,
+        "p50": 23.38,
+        "p99": 23.89
+      },
+      "tok_s": {
+        "min": 170895.4,
+        "med": 175192.2,
+        "max": 180274.6
+      },
+      "peak_vram_allocated_gib": 1.749,
+      "gpu_total_vram_gib": 7.625,
+      "vram_limit_gib": 6.8,
+      "within_vram_limit": true,
+      "safe": true,
+      "gpu": {
+        "gpu_util_pct": 100,
+        "power_w": {
+          "min": 89.5,
+          "med": 89.8,
+          "max": 90.0
+        }
+      },
+      "loss": {
+        "first": 12.1164,
+        "last": 11.9748,
+        "finite": true,
+        "min": 11.9542,
+        "max": 12.1791
+      }
+    },
+    "dense_100m": {
+      "name": "dense_100m",
+      "label": "Dense 100M (preset)",
+      "total_params": 98096896,
+      "batch_size": 8,
+      "seq_len": 512,
+      "grad_accum": 1,
+      "tokens_per_step": 4096,
+      "optimizer": "adamw_int8",
+      "precision": "bfloat16",
+      "gradient_checkpointing": false,
+      "timed_steps": 50,
+      "runs": 3,
+      "total_timed_steps": 150,
+      "step_ms": {
+        "min": 27.76,
+        "med": 28.31,
+        "max": 29.17,
+        "p50": 28.31,
+        "p99": 29.0
+      },
+      "tok_s": {
+        "min": 140407.7,
+        "med": 144691.9,
+        "max": 147531.6
+      },
+      "peak_vram_allocated_gib": 2.023,
+      "gpu_total_vram_gib": 7.625,
+      "vram_limit_gib": 6.8,
+      "within_vram_limit": true,
+      "safe": true,
+      "gpu": {
+        "gpu_util_pct": 100,
+        "power_w": {
+          "min": 89.4,
+          "med": 89.7,
+          "max": 90.2
+        }
+      },
+      "loss": {
+        "first": 11.9786,
+        "last": 11.8148,
+        "finite": true,
+        "min": 11.7764,
+        "max": 12.108
+      }
+    },
+    "dense_150m": {
+      "name": "dense_150m",
+      "label": "Dense ~150M (constructed)",
+      "total_params": 134129024,
+      "batch_size": 8,
+      "seq_len": 512,
+      "grad_accum": 1,
+      "tokens_per_step": 4096,
+      "optimizer": "adamw_int8",
+      "precision": "bfloat16",
+      "gradient_checkpointing": false,
+      "timed_steps": 50,
+      "runs": 3,
+      "total_timed_steps": 150,
+      "step_ms": {
+        "min": 35.85,
+        "med": 36.42,
+        "max": 37.02,
+        "p50": 36.42,
+        "p99": 37.01
+      },
+      "tok_s": {
+        "min": 110637.1,
+        "med": 112451.9,
+        "max": 114243.9
+      },
+      "peak_vram_allocated_gib": 2.497,
+      "gpu_total_vram_gib": 7.625,
+      "vram_limit_gib": 6.8,
+      "within_vram_limit": true,
+      "safe": true,
+      "gpu": {
+        "gpu_util_pct": 98.0,
+        "power_w": {
+          "min": 89.5,
+          "med": 89.8,
+          "max": 90.0
+        }
+      },
+      "loss": {
+        "first": 12.0581,
+        "last": 11.787,
+        "finite": true,
+        "min": 11.7719,
+        "max": 12.0835
+      }
+    },
+    "dense_200m": {
+      "name": "dense_200m",
+      "label": "Dense ~200M (constructed)",
+      "total_params": 171078656,
+      "batch_size": 8,
+      "seq_len": 512,
+      "grad_accum": 1,
+      "tokens_per_step": 4096,
+      "optimizer": "adamw_int8",
+      "precision": "bfloat16",
+      "gradient_checkpointing": false,
+      "timed_steps": 50,
+      "runs": 3,
+      "total_timed_steps": 150,
+      "step_ms": {
+        "min": 43.73,
+        "med": 44.21,
+        "max": 45.14,
+        "p50": 44.21,
+        "p99": 45.03
+      },
+      "tok_s": {
+        "min": 90733.1,
+        "med": 92642.1,
+        "max": 93669.9
+      },
+      "peak_vram_allocated_gib": 2.947,
+      "gpu_total_vram_gib": 7.625,
+      "vram_limit_gib": 6.8,
+      "within_vram_limit": true,
+      "safe": true,
+      "gpu": {
+        "gpu_util_pct": 100,
+        "power_w": {
+          "min": 89.5,
+          "med": 89.8,
+          "max": 90.1
+        }
+      },
+      "loss": {
+        "first": 11.9318,
+        "last": 11.6897,
+        "finite": true,
+        "min": 11.6639,
+        "max": 12.0268
+      }
+    }
+  }
+}

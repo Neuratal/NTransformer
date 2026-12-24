@@ -34,7 +34,9 @@ Design contract:
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
+import math
 import os
 import time
 import warnings
@@ -45,9 +47,182 @@ from typing import Optional
 import torch
 import torch.distributed as dist
 
+_ORIG_CLIP_GRAD_NORM = torch.nn.utils.clip_grad_norm_
+
+
+def _fused_grad_norm_sq(grads):
+    """Optional single-launch grad-norm fast path; ``None`` means "use torch".
+
+    ``NEURATAL_FUSED_CLIP=0`` disables it (env kill switch, also used by the
+    A/B benchmark harness).
+    """
+    if os.environ.get("NEURATAL_FUSED_CLIP", "1") == "0":
+        return None
+    from neuratal.kernels.grad_norm import fused_grad_norm_sq
+
+    sq = fused_grad_norm_sq(grads)
+    if sq is None or sq.device.type != "cuda":
+        return None
+    return sq.sqrt()
+
+
+def fast_clip_grad_norm_(
+    parameters,
+    max_norm: float,
+    *,
+    return_float: bool = False,
+    apply_scale: bool = True,
+):
+    """L2 gradient norm clipping that skips the full-HBM ``_foreach_mul_`` pass when norm <= max_norm.
+
+    When ``apply_scale=False``, returns the unclipped norm without modifying gradients so a
+    custom optimizer kernel (e.g. ``Int8AdamW(grad_scale=...)``) can fold clipping in registers.
+    Respects monkeypatching of ``torch.nn.utils.clip_grad_norm_`` in unit tests.
+    """
+    if torch.nn.utils.clip_grad_norm_ is not _ORIG_CLIP_GRAD_NORM:
+        gn = torch.nn.utils.clip_grad_norm_(parameters, max_norm)
+        return (gn, float(gn)) if return_float else gn
+
+    grads = [p.grad for p in parameters if p.grad is not None]
+    if not grads:
+        z = torch.tensor(0.0)
+        return (z, 0.0) if return_float else z
+
+    # Fast path: one Triton launch over a pointer table instead of
+    # `torch._foreach_norm` (which costs ~4 us of host time per tensor and
+    # returns per-tensor norms rounded to the gradient dtype).  See
+    # kernels/grad_norm.py.  Returns the same fp32 norm as the slow path but
+    # accurate to ~1e-7 instead of ~1e-3 (bf16 rounding of each sub-norm).
+    total_norm = _fused_grad_norm_sq(grads)
+    by_dev: dict[torch.device, list[torch.Tensor]] = {}
+    if total_norm is None:
+        # Group grads by device so _foreach_norm runs in one multi-tensor launch per device
+        for g in grads:
+            by_dev.setdefault(g.device, []).append(g)
+        dev_norms: list[torch.Tensor] = []
+        for dev_grads in by_dev.values():
+            per_g = torch._foreach_norm(dev_grads, 2.0)
+            dev_norms.append(torch.linalg.vector_norm(torch.stack(per_g).float()))
+        total_norm = dev_norms[0] if len(dev_norms) == 1 else torch.linalg.vector_norm(torch.stack([n.cpu() for n in dev_norms]))
+    gn_val = float(total_norm.item())
+
+    max_n = float(max_norm)
+    if apply_scale and math.isfinite(gn_val) and gn_val > max_n and max_n >= 0.0:
+        clip_coef = max_n / (gn_val + 1e-6)
+        if clip_coef < 1.0:
+            if not by_dev:
+                for g in grads:
+                    by_dev.setdefault(g.device, []).append(g)
+            for dev_grads in by_dev.values():
+                torch._foreach_mul_(dev_grads, clip_coef)
+
+    return (total_norm, gn_val) if return_float else total_norm
+
+
+class _FastTokenBatchIterator:
+    """Vectorized zero-overhead batch slicer for in-memory ``TokenDataset`` (num_workers == 0).
+
+    Avoids per-sample Python ``__getitem__`` + ``torch.stack`` overhead and reuses
+    a pinned host buffer for asynchronous H2D copies.
+    """
+
+    def __init__(self, dataset, batch_size: int, *, shuffle: bool = True, pin_memory: bool = False):
+        self.data = dataset.data
+        self.seq_len = dataset.sequence_length
+        self.num_seq = dataset.num_sequences
+        self.batch_size = batch_size
+        self.shuffle = shuffle
+        self.pin_memory = pin_memory and torch.cuda.is_available()
+        self._offsets = torch.arange(self.seq_len + 1, dtype=torch.int64).unsqueeze(0)
+        self._bufs = [
+            torch.empty((batch_size, self.seq_len + 1), dtype=torch.int64, pin_memory=self.pin_memory)
+            for _ in range(2)
+        ]
+        self._slot = 0
+        self._perm: Optional[torch.Tensor] = None
+        self._pos = 0
+        self._reset_epoch()
+
+    def _reset_epoch(self) -> None:
+        if self.shuffle:
+            self._perm = torch.randperm(self.num_seq)
+        else:
+            self._perm = torch.arange(self.num_seq)
+        self._pos = 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> dict[str, torch.Tensor]:
+        if self._pos + self.batch_size > self.num_seq:
+            self._reset_epoch()
+            if self.batch_size > self.num_seq:
+                raise StopIteration
+        idx = self._perm[self._pos : self._pos + self.batch_size]
+        self._pos += self.batch_size
+        buf = self._bufs[self._slot]
+        self._slot ^= 1
+        gather_idx = idx.unsqueeze(1) * self.seq_len + self._offsets
+        torch.index_select(self.data, 0, gather_idx.reshape(-1), out=buf.reshape(-1))
+        return {
+            "input_ids": buf[:, :-1],
+            "labels": buf[:, 1:],
+        }
+
+class _CUDAPrefetchIterator:
+    """Overlap next-batch H2D copy on a dedicated CUDA stream when using pinned host batches."""
+
+    def __init__(self, base_iter, device: str, reset_fn=None):
+        self._it = base_iter
+        self._device = device
+        self._reset_fn = reset_fn
+        self._stream = torch.cuda.Stream(device=device)
+        self._next_batch: Optional[dict[str, torch.Tensor]] = None
+        self._exhausted = False
+        self._prefetch()
+
+    def _prefetch(self) -> None:
+        try:
+            b = next(self._it)
+        except StopIteration:
+            if self._reset_fn is not None:
+                self._it = self._reset_fn()
+                try:
+                    b = next(self._it)
+                except StopIteration:
+                    self._exhausted = True
+                    self._next_batch = None
+                    return
+            else:
+                self._exhausted = True
+                self._next_batch = None
+                return
+        with torch.cuda.stream(self._stream):
+            self._next_batch = {
+                k: v.to(self._device, non_blocking=True) if torch.is_tensor(v) else v
+                for k, v in b.items()
+            }
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> dict[str, torch.Tensor]:
+        if self._exhausted or self._next_batch is None:
+            raise StopIteration
+        cur_stream = torch.cuda.current_stream(device=self._device)
+        cur_stream.wait_stream(self._stream)
+        batch = self._next_batch
+        for v in batch.values():
+            if torch.is_tensor(v):
+                v.record_stream(cur_stream)
+        self._prefetch()
+        return batch
+
+
 from neuratal.model.model import NeuratalModel
 from neuratal.training.chunked_linear_ce import chunked_linear_cross_entropy
 from neuratal.training.optim import (
+    Int8AdamW,
     WarmupCosineSchedule,
     WarmupStableDecaySchedule,
     build_optimizer,
@@ -88,8 +263,13 @@ class TrainConfig:
     checkpoint_every_steps: int = 500
     # wall-clock control for bounded runs (default: unlimited — historical behavior)
     deadline_unix: Optional[float] = None   # stop starting new optimizer steps after this time
+    quota_active_seconds: Optional[float] = None  # active training-loop seconds before pausing
     progress_log_seconds: float = 0.0       # print a progress line every N seconds (0 = off)
     save_final_checkpoint: bool = False     # save ckpt-final when the loop exits for ANY reason
+    # runtime stability / latency jitter control
+    pin_pcores: bool = True                 # pin single-process Linux runs to P-cores on hybrid CPUs
+    gc_pause_guard: bool = True             # defer Gen-2 cyclic GC to checkpoint/eval boundaries on CUDA
+    async_prefetch: bool = True             # overlap next pinned H2D transfer on dedicated CUDA stream
     # misc
     seed: int = 1234
     max_steps: int = 10_000
@@ -225,13 +405,82 @@ def _tf32_context(enabled: bool):
         return
     prev_mm = torch.backends.cuda.matmul.allow_tf32
     prev_cudnn = torch.backends.cudnn.allow_tf32
+    prev_prec = torch.get_float32_matmul_precision() if hasattr(torch, "get_float32_matmul_precision") else None
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
+    if hasattr(torch, "set_float32_matmul_precision"):
+        torch.set_float32_matmul_precision("high")
     try:
         yield
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_mm
         torch.backends.cudnn.allow_tf32 = prev_cudnn
+        if prev_prec is not None and hasattr(torch, "set_float32_matmul_precision"):
+            torch.set_float32_matmul_precision(prev_prec)
+
+
+def _detect_hybrid_pcores(allowed_cpus: set[int]) -> set[int] | None:
+    """Return P-core CPU IDs on Linux hybrid CPUs (e.g. Intel 12th+ Gen), or None if uniform."""
+    if not hasattr(os, "sched_getaffinity") or len(allowed_cpus) <= 2:
+        return None
+    freqs: dict[int, int] = {}
+    for cpu in allowed_cpus:
+        p = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq")
+        try:
+            freqs[cpu] = int(p.read_text().strip())
+        except OSError:
+            return None
+    if not freqs:
+        return None
+    max_f = max(freqs.values())
+    min_f = min(freqs.values())
+    if max_f <= min_f:
+        return None
+    pcores = {cpu for cpu, f in freqs.items() if f >= 0.85 * max_f}
+    return pcores if 0 < len(pcores) < len(allowed_cpus) else None
+
+
+@contextlib.contextmanager
+def _hybrid_pcore_affinity(enabled: bool):
+    """Temporarily pin single-process training to P-cores to avoid E-core host starvation spikes."""
+    if not enabled or not hasattr(os, "sched_setaffinity"):
+        yield
+        return
+    try:
+        orig_mask = os.sched_getaffinity(0)
+        pcores = _detect_hybrid_pcores(set(orig_mask))
+        if pcores:
+            os.sched_setaffinity(0, pcores)
+        else:
+            orig_mask = None
+    except OSError:
+        orig_mask = None
+    try:
+        yield
+    finally:
+        if orig_mask is not None:
+            try:
+                os.sched_setaffinity(0, orig_mask)
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def _training_gc_context(enabled: bool):
+    """Pause automatic Gen-2 cyclic GC during hot training steps to prevent ~40ms pause spikes."""
+    if not enabled:
+        yield
+        return
+    was_enabled = gc.isenabled()
+    if was_enabled:
+        gc.collect()
+        gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+            gc.collect()
 
 
 def train(
@@ -312,7 +561,9 @@ def train(
     enable_tf32 = _device_of(model).type == "cuda" and cfg.allow_tf32 and cfg.precision != "float32"
     core = model.module if hasattr(model, "module") else model
 
-    with _tf32_context(enable_tf32):
+    pin_pcores = bool(cfg.pin_pcores and world_size == 1 and _device_of(model).type == "cuda")
+    gc_guard = bool(cfg.gc_pause_guard and _device_of(model).type == "cuda")
+    with _tf32_context(enable_tf32), _hybrid_pcore_affinity(pin_pcores), _training_gc_context(gc_guard):
         return _run_train_loop(
             model, train_module, ddp_model, core, optimizer, scheduler,
             train_data, val_data, cfg, is_main, use_amp, amp_dtype, use_scaler,
@@ -358,14 +609,28 @@ def _run_train_loop(
     total_steps = requested_total
 
     from torch.utils.data import DataLoader
-    from neuratal.training.data import collate
+    from neuratal.training.data import TokenDataset, collate
 
     core = model.module if hasattr(model, "module") else model
-    dl = DataLoader(train_data, batch_size=cfg.batch_size, shuffle=True,
-                    num_workers=cfg.num_workers, collate_fn=collate, drop_last=True,
-                    pin_memory=(_device_of(model).type == "cuda"),
-                    persistent_workers=(cfg.num_workers > 0))
-    data_iter = iter(dl)
+    use_fast_loader = (
+        isinstance(train_data, TokenDataset)
+        and cfg.num_workers == 0
+        and len(train_data) >= cfg.batch_size
+    )
+    if use_fast_loader:
+        dl = None
+        data_iter = _FastTokenBatchIterator(
+            train_data,
+            cfg.batch_size,
+            shuffle=True,
+            pin_memory=(_device_of(model).type == "cuda"),
+        )
+    else:
+        dl = DataLoader(train_data, batch_size=cfg.batch_size, shuffle=True,
+                        num_workers=cfg.num_workers, collate_fn=collate, drop_last=True,
+                        pin_memory=(_device_of(model).type == "cuda"),
+                        persistent_workers=(cfg.num_workers > 0))
+        data_iter = iter(dl)
 
     # Best-effort data cursor restoration (exact for shuffle=False).
     if resume_from is not None:
@@ -375,8 +640,21 @@ def _run_train_loop(
             try:
                 next(data_iter)
             except StopIteration:
-                data_iter = iter(dl)
+                if dl is not None:
+                    data_iter = iter(dl)
                 break
+
+    use_prefetch = bool(
+        cfg.async_prefetch
+        and _device_of(model).type == "cuda"
+        and torch.cuda.is_available()
+    )
+    if use_prefetch:
+        data_iter = _CUDAPrefetchIterator(
+            data_iter,
+            cfg.device,
+            reset_fn=(lambda: iter(dl)) if dl is not None else None,
+        )
 
     def joint_loss(ids, labels):
         # Enters only through the (possibly DDP-wrapped) joint loss module on
@@ -425,10 +703,17 @@ def _run_train_loop(
     iterations = 0
     grad_norm_ema: Optional[float] = None
     last_progress_log = time.perf_counter()
+    active_deadline = (
+        (last_progress_log + float(cfg.quota_active_seconds))
+        if cfg.quota_active_seconds is not None and cfg.quota_active_seconds > 0
+        else None
+    )
     while global_step < total_steps:
-        if cfg.deadline_unix is not None and time.time() > cfg.deadline_unix:
+        if (cfg.deadline_unix is not None and time.time() > cfg.deadline_unix) or (
+            active_deadline is not None and time.perf_counter() > active_deadline
+        ):
             print(
-                f"[engine] deadline reached after {time.time() - t0:.0f}s "
+                f"[engine] deadline reached after {time.perf_counter() - t0:.1f}s "
                 f"(tokens={tokens_seen}, step={global_step}/{total_steps}); "
                 "stopping before starting a new optimizer step", flush=True)
             break
@@ -452,10 +737,12 @@ def _run_train_loop(
             try:
                 batch = next(data_iter)
             except StopIteration:
+                if dl is None or use_prefetch:
+                    raise
                 data_iter = iter(dl)
                 batch = next(data_iter)
-            ids = batch["input_ids"].to(cfg.device, non_blocking=True)
-            labels = batch["labels"].to(cfg.device, non_blocking=True)
+            ids = batch["input_ids"] if use_prefetch else batch["input_ids"].to(cfg.device, non_blocking=True)
+            labels = batch["labels"] if use_prefetch else batch["labels"].to(cfg.device, non_blocking=True)
             sync_ctx = (
                 ddp_model.no_sync()
                 if ddp_model is not None and micro_idx < cfg.gradient_accumulation_steps - 1
@@ -507,14 +794,16 @@ def _run_train_loop(
 
         if use_scaler:
             scaler.unscale_(optimizer)
-            grad_norm = torch.nn.utils.clip_grad_norm_(train_module.parameters(), cfg.grad_clip_norm)
-            is_finite = bool(torch.isfinite(grad_norm))
+            grad_norm, gn_val = fast_clip_grad_norm_(
+                train_module.parameters(), cfg.grad_clip_norm, return_float=True
+            )
+            is_finite = math.isfinite(gn_val)
             spike = (
                 is_finite
                 and cfg.grad_spike_threshold is not None
                 and grad_norm_ema is not None
                 and global_step >= max(5, cfg.warmup_steps)
-                and float(grad_norm) > float(cfg.grad_spike_threshold) * grad_norm_ema
+                and gn_val > float(cfg.grad_spike_threshold) * grad_norm_ema
             )
             if spike:
                 skipped = True
@@ -525,17 +814,29 @@ def _run_train_loop(
                 scaler.update()
                 skipped = not is_finite
         else:
-            grad_norm = torch.nn.utils.clip_grad_norm_(train_module.parameters(), cfg.grad_clip_norm)
-            is_finite = bool(torch.isfinite(grad_norm))
+            defer_clip_scale = (
+                isinstance(optimizer, Int8AdamW)
+                and (torch.nn.utils.clip_grad_norm_ is _ORIG_CLIP_GRAD_NORM)
+            )
+            grad_norm, gn_val = fast_clip_grad_norm_(
+                train_module.parameters(), cfg.grad_clip_norm, return_float=True,
+                apply_scale=not defer_clip_scale,
+            )
+            is_finite = math.isfinite(gn_val)
             spike = (
                 is_finite
                 and cfg.grad_spike_threshold is not None
                 and grad_norm_ema is not None
                 and global_step >= max(5, cfg.warmup_steps)
-                and float(grad_norm) > float(cfg.grad_spike_threshold) * grad_norm_ema
+                and gn_val > float(cfg.grad_spike_threshold) * grad_norm_ema
             )
             if is_finite and not spike:
-                optimizer.step()
+                if defer_clip_scale:
+                    max_n = float(cfg.grad_clip_norm)
+                    clip_scale = (max_n / (gn_val + 1e-6)) if (max_n >= 0.0 and gn_val > max_n) else 1.0
+                    optimizer.step(grad_scale=min(1.0, clip_scale))
+                else:
+                    optimizer.step()
                 skipped = False
             else:
                 # Non-finite or spike grads: refuse to poison the weights;
@@ -544,7 +845,7 @@ def _run_train_loop(
         if skipped:
             reason = "gradient spike" if spike else "non-finite gradient norm"
             print(
-                f"[step {step}] {reason} ({float(grad_norm)}); "
+                f"[step {step}] {reason} ({gn_val}); "
                 "optimizer step and LR schedule SKIPPED (weights unchanged)",
                 flush=True,
             )
@@ -552,11 +853,10 @@ def _run_train_loop(
                 "step": step,
                 "iteration": iterations,
                 "tokens_seen": tokens_seen,
-                "grad_norm": float(grad_norm) if torch.isfinite(grad_norm) else None,
+                "grad_norm": gn_val if is_finite else None,
                 "skipped": True,
             })
             continue
-        gn_val = float(grad_norm)
         grad_norm_ema = gn_val if grad_norm_ema is None else (0.9 * grad_norm_ema + 0.1 * gn_val)
         scheduler.step()
         core.update_moe_biases()
@@ -603,6 +903,8 @@ def _run_train_loop(
             )
 
         if is_main and step % cfg.checkpoint_every_steps == 0:
+            if not gc.isenabled():
+                gc.collect()
             save_training_checkpoint(model, optimizer, scheduler, out_dir / f"ckpt-{step}",
                                      global_step=step, tokens_seen=tokens_seen,
                                      tokenizer_fingerprint=cfg.tokenizer_fingerprint,

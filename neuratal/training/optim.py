@@ -9,24 +9,47 @@ from typing import Any
 
 import torch
 
+from neuratal.kernels.int8_adamw import triton_int8_adamw_step
+from neuratal.kernels.muon_fused import (
+    can_use_triton_muon,
+    triton_muon_apply_bucket,
+    triton_muon_prep_bucket,
+)
+
 
 # ---------------------------------------------------------------------
 # Newton-Schulz orthogonalization for Muon (Keller Jordan et al. / Moonlight)
 # ---------------------------------------------------------------------
-def _zeropower_via_newtonschulz5_batched(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
-    """Batched 5-step quintic Newton-Schulz for ``G`` of shape ``[B, M, N]``."""
+def _ns5_prealloc_short_first(X: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """In-place double-buffered 5-step Newton-Schulz on contiguous short-side-first ``[B, M, N]`` (``M <= N``)."""
     a, b, c = (3.4445, -4.7750, 2.0315)
+    norms = torch.linalg.vector_norm(X, dim=(1, 2), keepdim=True).clamp_min_(1e-7)
+    X = X / norms
+    A = torch.empty((X.size(0), X.size(1), X.size(1)), device=X.device, dtype=X.dtype)
+    B = torch.empty_like(A)
+    X_next = torch.empty_like(X)
+    for _ in range(steps):
+        torch.bmm(X, X.transpose(1, 2), out=A)
+        torch.baddbmm(A, A, A, beta=b, alpha=c, out=B)
+        torch.baddbmm(X, B, X, beta=a, alpha=1.0, out=X_next)
+        X, X_next = X_next, X
+    return X
+
+
+def _zeropower_via_newtonschulz5_batched(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
+    """Batched 5-step quintic Newton-Schulz for ``G`` of shape ``[B, M, N]``.
+
+    Uses contiguous short-side-first layout + pre-allocated double-buffered
+    cuBLAS ``baddbmm`` epilogue fusion to eliminate intermediate copies.
+    """
     work_dtype = torch.bfloat16 if G.is_cuda else torch.float32
-    X = G.to(work_dtype)
+    X = G if G.dtype == work_dtype else G.to(work_dtype)
     transposed = X.size(1) > X.size(2)
     if transposed:
-        X = X.transpose(1, 2)
-    norms = X.flatten(1).norm(dim=1).clamp_min(1e-7).view(-1, 1, 1)
-    X = X / norms
-    for _ in range(steps):
-        A = torch.bmm(X, X.transpose(1, 2))
-        B = b * A + c * torch.bmm(A, A)
-        X = a * X + torch.bmm(B, X)
+        X = X.transpose(1, 2).contiguous()
+    elif not X.is_contiguous():
+        X = X.contiguous()
+    X = _ns5_prealloc_short_first(X, steps=steps)
     if transposed:
         X = X.transpose(1, 2)
     return X
@@ -66,7 +89,7 @@ class MuonAdamW(torch.optim.Optimizer):
         super().__init__(params, defaults)
 
     @torch.no_grad()
-    def step(self, closure=None):
+    def step(self, closure=None, *, grad_scale: float = 1.0):
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -81,61 +104,122 @@ class MuonAdamW(torch.optim.Optimizer):
                 mom = group["momentum"]
                 nesterov = group["nesterov"]
                 ns_steps = group["ns_steps"]
-                # Group by (shape, device, dtype) so Newton-Schulz runs via batched bmm
-                buckets: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+                # Bucket by (shape, device, p.dtype, g.dtype) so fused Triton prep/apply
+                # and pre-allocated double-buffered Newton-Schulz run with zero extra copies.
+                buckets: dict[tuple, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
                 for p in group["params"]:
                     if p.grad is None or p.grad.ndim != 2:
                         continue
-                    g = p.grad
                     state = self.state[p]
                     if "momentum_buffer" not in state:
                         state["momentum_buffer"] = torch.zeros_like(p, dtype=torch.float32)
-                    buf = state["momentum_buffer"]
-                    g32 = g.float()
-                    buf.mul_(mom).add_(g32)
-                    update = g32.add(buf, alpha=mom) if nesterov else buf
-                    buckets.setdefault((p.shape, p.device, p.dtype), []).append((p, update))
-
-                for (shape, _, pdtype), items in buckets.items():
-                    scale = 0.2 * math.sqrt(max(shape[0], shape[1]))
-                    stacked = torch.stack([u for _, u in items], dim=0)
-                    orthos = _zeropower_via_newtonschulz5_batched(stacked, steps=ns_steps).to(pdtype)
-                    if wd != 0.0:
-                        torch._foreach_mul_([p for p, _ in items], 1.0 - lr * wd)
-                    torch._foreach_add_(
-                        [p for p, _ in items],
-                        list(orthos.unbind(0)),
-                        alpha=-lr * scale,
+                    g = p.grad if p.grad.is_contiguous() else p.grad.contiguous()
+                    buckets.setdefault((p.shape, p.device, p.dtype, g.dtype), []).append(
+                        (p, g, state["momentum_buffer"])
                     )
+
+                for (shape, dev, pdtype, _gdtype), items in buckets.items():
+                    scale = 0.2 * math.sqrt(max(shape[0], shape[1]))
+                    ps = [x[0] for x in items]
+                    gs = [x[1] for x in items]
+                    bs = [x[2] for x in items]
+                    if can_use_triton_muon(ps, gs, bs):
+                        stacked_bf, transposed = triton_muon_prep_bucket(
+                            gs, bs, mom=mom, nesterov=nesterov
+                        )
+                        orthos_bf = _ns5_prealloc_short_first(stacked_bf, steps=ns_steps)
+                        triton_muon_apply_bucket(
+                            ps,
+                            orthos_bf,
+                            transposed_ortho=transposed,
+                            wd_mult=1.0 - lr * wd,
+                            neg_lr_scale=-lr * scale,
+                        )
+                    else:
+                        gs32 = [g if g.dtype == torch.float32 else g.float() for g in gs]
+                        torch._foreach_mul_(bs, mom)
+                        torch._foreach_add_(bs, gs32)
+                        updates = torch._foreach_add(gs32, bs, alpha=mom) if nesterov else bs
+                        work_dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+                        stacked = torch.stack(
+                            [u if u.dtype == work_dtype else u.to(work_dtype) for u in updates],
+                            dim=0,
+                        )
+                        orthos = _zeropower_via_newtonschulz5_batched(stacked, steps=ns_steps)
+                        if orthos.dtype != pdtype:
+                            orthos = orthos.to(pdtype)
+                        if wd != 0.0:
+                            torch._foreach_mul_(ps, 1.0 - lr * wd)
+                        torch._foreach_add_(ps, list(orthos.unbind(0)), alpha=-lr * scale)
             else:
                 beta1, beta2 = group["betas"]
                 eps = group["eps"]
-                # Read step once per group (all params in group advance together) to avoid N host syncs
-                group_step: int | None = None
+                adam_params: list[torch.Tensor] = []
+                adam_grads: list[torch.Tensor] = []
+                adam_exp_avg: list[torch.Tensor] = []
+                adam_exp_avg_sq: list[torch.Tensor] = []
+                adam_steps: list[torch.Tensor] = []
+                can_fused = True
                 for p in group["params"]:
                     if p.grad is None:
                         continue
-                    g = p.grad
                     state = self.state[p]
                     if len(state) == 0:
-                        state["step"] = torch.zeros((), dtype=torch.int64, device=p.device)
-                        state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
-                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
-                    step_t = state["step"]
-                    step_t.add_(1)
-                    if group_step is None:
-                        group_step = int(step_t.item())
-                    exp_avg = state["exp_avg"]
-                    exp_avg_sq = state["exp_avg_sq"]
-                    g32 = g.float()
-                    exp_avg.mul_(beta1).add_(g32, alpha=1.0 - beta1)
-                    exp_avg_sq.mul_(beta2).addcmul_(g32, g32, value=1.0 - beta2)
-                    bc1 = 1.0 - beta1 ** group_step
-                    bc2 = 1.0 - beta2 ** group_step
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
-                    if wd != 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.addcdiv_(exp_avg / bc1, denom, value=-lr)
+                        state["step"] = torch.zeros((), dtype=torch.float32, device=p.device)
+                        state["exp_avg"] = torch.zeros_like(p, dtype=p.dtype)
+                        state["exp_avg_sq"] = torch.zeros_like(p, dtype=p.dtype)
+                    elif state["step"].dtype != torch.float32:
+                        state["step"] = state["step"].to(dtype=torch.float32, device=p.device)
+                    if not (p.is_cuda and p.is_floating_point() and p.grad.dtype == p.dtype and state["exp_avg"].dtype == p.dtype):
+                        can_fused = False
+                    adam_params.append(p)
+                    adam_grads.append(p.grad)
+                    adam_exp_avg.append(state["exp_avg"])
+                    adam_exp_avg_sq.append(state["exp_avg_sq"])
+                    adam_steps.append(state["step"])
+
+                if adam_params:
+                    if can_fused:
+                        torch.optim._functional.adamw(
+                            adam_params,
+                            adam_grads,
+                            adam_exp_avg,
+                            adam_exp_avg_sq,
+                            [],
+                            adam_steps,
+                            foreach=False,
+                            amsgrad=False,
+                            beta1=beta1,
+                            beta2=beta2,
+                            lr=lr,
+                            weight_decay=wd,
+                            eps=eps,
+                            maximize=False,
+                            capturable=False,
+                            differentiable=False,
+                            fused=True,
+                        )
+                    else:
+                        group_step: int | None = None
+                        for p, g, exp_avg, exp_avg_sq, step_t in zip(
+                            adam_params, adam_grads, adam_exp_avg, adam_exp_avg_sq, adam_steps
+                        ):
+                            step_t.add_(1)
+                            if group_step is None:
+                                group_step = int(step_t.item())
+                            g32 = g.float()
+                            ea32 = exp_avg.float()
+                            eas32 = exp_avg_sq.float()
+                            ea32.mul_(beta1).add_(g32, alpha=1.0 - beta1)
+                            eas32.mul_(beta2).addcmul_(g32, g32, value=1.0 - beta2)
+                            exp_avg.copy_(ea32)
+                            exp_avg_sq.copy_(eas32)
+                            bc1 = 1.0 - beta1 ** group_step
+                            bc2 = 1.0 - beta2 ** group_step
+                            denom = (eas32.sqrt() / math.sqrt(bc2)).add_(eps)
+                            if wd != 0.0:
+                                p.mul_(1.0 - lr * wd)
+                            p.addcdiv_((ea32 / bc1).to(p.dtype), denom.to(p.dtype), value=-lr)
         return loss
 
 
@@ -224,7 +308,7 @@ class Int8AdamW(torch.optim.Optimizer):
         super().__init__(params, defaults)
 
     @torch.no_grad()
-    def step(self, closure=None):
+    def step(self, closure=None, *, grad_scale: float = 1.0):
         loss = None
         if closure is not None:
             with torch.enable_grad():
@@ -241,22 +325,44 @@ class Int8AdamW(torch.optim.Optimizer):
             for p in group["params"]:
                 if p.grad is None:
                     continue
-                g32 = p.grad.float()
+                g = p.grad
                 state = self.state[p]
                 if len(state) == 0:
                     n = p.numel()
                     nb = max(1, (n + bs - 1) // bs)
-                    state["step"] = torch.zeros((), dtype=torch.int64, device=p.device)
+                    state["step"] = 0
                     state["m_q"] = torch.zeros(n, dtype=torch.int8, device=p.device)
                     state["m_scale"] = torch.ones(nb, dtype=torch.float32, device=p.device)
                     state["v_q"] = torch.zeros(n, dtype=torch.uint8, device=p.device)
                     state["v_min"] = torch.zeros(nb, dtype=torch.float32, device=p.device)
                     state["v_step"] = torch.ones(nb, dtype=torch.float32, device=p.device)
 
-                state["step"].add_(1)
+                prev_s = state["step"]
+                cur_s = (int(prev_s.item()) if torch.is_tensor(prev_s) else int(prev_s)) + 1
+                state["step"] = cur_s
                 if group_step is None:
-                    group_step = int(state["step"].item())
+                    group_step = cur_s
 
+                if triton_int8_adamw_step(
+                    p,
+                    g if g.is_contiguous() else g.contiguous(),
+                    state["m_q"],
+                    state["m_scale"],
+                    state["v_q"],
+                    state["v_min"],
+                    state["v_step"],
+                    step=group_step,
+                    lr=lr,
+                    weight_decay=wd,
+                    beta1=beta1,
+                    beta2=beta2,
+                    eps=eps,
+                    block_size=bs,
+                    grad_scale=grad_scale,
+                ):
+                    continue
+
+                g32 = g.float() if grad_scale == 1.0 else (g.float() * float(grad_scale))
                 m = _dequantize_signed_block(state["m_q"], state["m_scale"], bs, p.shape)
                 v = _dequantize_log_unsigned_block(state["v_q"], state["v_min"], state["v_step"], bs, p.shape)
 
@@ -276,7 +382,7 @@ class Int8AdamW(torch.optim.Optimizer):
                 denom = (v.sqrt() / math.sqrt(bc2)).add_(eps)
                 if wd != 0.0:
                     p.mul_(1.0 - lr * wd)
-                p.addcdiv_(m / bc1, denom, value=-lr)
+                p.addcdiv_((m / bc1).to(p.dtype), denom.to(p.dtype), value=-lr)
         return loss
 
 

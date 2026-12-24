@@ -111,9 +111,34 @@ class _TritonSwiGLUFn(torch.autograd.Function):
         return d_gu.view(ctx.orig_shape)
 
 
+def _swiglu_fwd_infer(gate_up: torch.Tensor) -> torch.Tensor:
+    orig_shape = gate_up.shape
+    two_i = orig_shape[-1]
+    I = two_i // 2
+    gu_2d = gate_up.reshape(-1, two_i) if gate_up.is_contiguous() else gate_up.contiguous().view(-1, two_i)
+    N = gu_2d.size(0)
+    out = torch.empty((N, I), device=gate_up.device, dtype=gate_up.dtype)
+    if N > 0 and I > 0:
+        if N == 1:
+            BLOCK_M, BLOCK_I = 1, 256
+        else:
+            BLOCK_M, BLOCK_I = 16, 128
+        grid = (triton.cdiv(N, BLOCK_M), triton.cdiv(I, BLOCK_I))
+        _swiglu_fwd_kernel[grid](
+            gu_2d, out,
+            gu_2d.stride(0), out.stride(0),
+            N, I,
+            BLOCK_M=BLOCK_M, BLOCK_I=BLOCK_I,
+            num_warps=4,
+        )
+    return out.view(*orig_shape[:-1], I)
+
+
 def triton_swiglu(gate_up: torch.Tensor) -> torch.Tensor:
     """Compute ``silu(gate) * up`` from packed ``[..., 2*I]`` without split/intermediate buffers."""
     if _HAS_TRITON and gate_up.is_cuda and gate_up.dtype in (torch.float32, torch.bfloat16, torch.float16):
+        if not (torch.is_grad_enabled() and gate_up.requires_grad):
+            return _swiglu_fwd_infer(gate_up)
         return _TritonSwiGLUFn.apply(gate_up)
     gate, up = gate_up.chunk(2, dim=-1)
     return F.silu(gate) * up

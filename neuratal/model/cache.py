@@ -23,6 +23,7 @@ from typing import Optional
 import torch
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.kv_decode import can_use_triton_kv_decode, triton_kv_cache_write
 
 
 class CacheOverflowError(RuntimeError):
@@ -122,12 +123,21 @@ class KVCache:
             )
         self._pending = new_tokens  # constant across layers within one forward pass
         if self.quant == "int8":
-            kq, ks = _quantize_kv_int8(key)
-            vq, vs = _quantize_kv_int8(value)
-            self._keys[layer_idx][:, :, start:end] = kq
-            self._values[layer_idx][:, :, start:end] = vq
-            self._key_scales[layer_idx][:, :, start:end] = ks
-            self._value_scales[layer_idx][:, :, start:end] = vs
+            if key.is_cuda and can_use_triton_kv_decode(key):
+                triton_kv_cache_write(
+                    key, value,
+                    self._keys[layer_idx], self._values[layer_idx],
+                    start_pos=start,
+                    k_scales=self._key_scales[layer_idx],
+                    v_scales=self._value_scales[layer_idx],
+                )
+            else:
+                kq, ks = _quantize_kv_int8(key)
+                vq, vs = _quantize_kv_int8(value)
+                self._keys[layer_idx][:, :, start:end] = kq
+                self._values[layer_idx][:, :, start:end] = vq
+                self._key_scales[layer_idx][:, :, start:end] = ks
+                self._value_scales[layer_idx][:, :, start:end] = vs
             return (
                 _dequantize_kv_int8(self._keys[layer_idx][:, :, :end], self._key_scales[layer_idx][:, :, :end]),
                 _dequantize_kv_int8(self._values[layer_idx][:, :, :end], self._value_scales[layer_idx][:, :, :end]),
@@ -135,6 +145,57 @@ class KVCache:
         self._keys[layer_idx][:, :, start:end] = key
         self._values[layer_idx][:, :, start:end] = value
         return self._keys[layer_idx][:, :, :end], self._values[layer_idx][:, :, :end]
+
+    def write_only(self, layer_idx: int, key: torch.Tensor, value: torch.Tensor) -> int:
+        """Write ``key, value`` into the cache without returning dequantized history; returns new ``kv_len``."""
+        if key.shape != value.shape or key.dim() != 4:
+            raise ValueError(f"invalid key/value shapes: {tuple(key.shape)} vs {tuple(value.shape)}")
+        if not (0 <= layer_idx < self.num_layers):
+            raise ValueError(f"layer_idx out of range: {layer_idx}")
+        if not self.is_initialized:
+            self.initialize(key.size(0), key.device, key.dtype)
+        elif key.size(0) != self.batch_size:
+            raise RuntimeError(f"batch size changed from {self.batch_size} to {key.size(0)}")
+        elif key.device != self.device or key.dtype != self.dtype:
+            raise RuntimeError(f"cache device/dtype mismatch: ({self.device}, {self.dtype}) vs ({key.device}, {key.dtype})")
+        new_tokens = key.size(2)
+        start = self._length
+        end = start + new_tokens
+        if end > self.capacity:
+            raise CacheOverflowError(
+                f"KV cache overflow at layer {layer_idx}: capacity={self.capacity}, "
+                f"current length={self._length}, incoming tokens={new_tokens}"
+            )
+        self._pending = new_tokens
+        if key.is_cuda and can_use_triton_kv_decode(key):
+            triton_kv_cache_write(
+                key, value,
+                self._keys[layer_idx], self._values[layer_idx],
+                start_pos=start,
+                k_scales=self._key_scales[layer_idx] if self.quant == "int8" else None,
+                v_scales=self._value_scales[layer_idx] if self.quant == "int8" else None,
+            )
+        elif self.quant == "int8":
+            kq, ks = _quantize_kv_int8(key)
+            vq, vs = _quantize_kv_int8(value)
+            self._keys[layer_idx][:, :, start:end] = kq
+            self._values[layer_idx][:, :, start:end] = vq
+            self._key_scales[layer_idx][:, :, start:end] = ks
+            self._value_scales[layer_idx][:, :, start:end] = vs
+        else:
+            self._keys[layer_idx][:, :, start:end] = key
+            self._values[layer_idx][:, :, start:end] = value
+        return end
+
+    def get_decode_buffers(self, layer_idx: int):
+        if self.quant == "int8":
+            return (
+                self._keys[layer_idx],
+                self._values[layer_idx],
+                self._key_scales[layer_idx],
+                self._value_scales[layer_idx],
+            )
+        return self._keys[layer_idx], self._values[layer_idx], None, None
 
     def commit(self, num_tokens: int) -> None:
         """Advance the cache by ``num_tokens``. Must be called exactly once per forward pass."""
@@ -249,12 +310,21 @@ class HybridCache:
             )
         self._pending = new_tokens
         if self.quant == "int8":
-            kq, ks = _quantize_kv_int8(key)
-            vq, vs = _quantize_kv_int8(value)
-            self._keys[layer_idx][:, :, start:end] = kq
-            self._values[layer_idx][:, :, start:end] = vq
-            self._key_scales[layer_idx][:, :, start:end] = ks
-            self._value_scales[layer_idx][:, :, start:end] = vs
+            if key.is_cuda and can_use_triton_kv_decode(key):
+                triton_kv_cache_write(
+                    key, value,
+                    self._keys[layer_idx], self._values[layer_idx],
+                    start_pos=start,
+                    k_scales=self._key_scales[layer_idx],
+                    v_scales=self._value_scales[layer_idx],
+                )
+            else:
+                kq, ks = _quantize_kv_int8(key)
+                vq, vs = _quantize_kv_int8(value)
+                self._keys[layer_idx][:, :, start:end] = kq
+                self._values[layer_idx][:, :, start:end] = vq
+                self._key_scales[layer_idx][:, :, start:end] = ks
+                self._value_scales[layer_idx][:, :, start:end] = vs
             return (
                 _dequantize_kv_int8(self._keys[layer_idx][:, :, :end], self._key_scales[layer_idx][:, :, :end]),
                 _dequantize_kv_int8(self._values[layer_idx][:, :, :end], self._value_scales[layer_idx][:, :, :end]),
@@ -262,6 +332,52 @@ class HybridCache:
         self._keys[layer_idx][:, :, start:end] = key
         self._values[layer_idx][:, :, start:end] = value
         return self._keys[layer_idx][:, :, :end], self._values[layer_idx][:, :, :end]
+
+    def write_only(self, layer_idx: int, key: torch.Tensor, value: torch.Tensor) -> int:
+        if not self.is_initialized:
+            self.initialize(key.size(0), key.device, key.dtype)
+        elif key.size(0) != self.batch_size:
+            raise RuntimeError(f"batch size changed from {self.batch_size} to {key.size(0)}")
+        elif key.device != self.device or key.dtype != self.dtype:
+            raise RuntimeError(f"cache device/dtype mismatch: ({self.device}, {self.dtype}) vs ({key.device}, {key.dtype})")
+        new_tokens = key.size(2)
+        start = self._length
+        end = start + new_tokens
+        if end > self.capacity:
+            raise CacheOverflowError(
+                f"KV cache overflow at layer {layer_idx}: capacity={self.capacity}, "
+                f"current length={self._length}, incoming tokens={new_tokens}"
+            )
+        self._pending = new_tokens
+        if key.is_cuda and can_use_triton_kv_decode(key):
+            triton_kv_cache_write(
+                key, value,
+                self._keys[layer_idx], self._values[layer_idx],
+                start_pos=start,
+                k_scales=self._key_scales[layer_idx] if self.quant == "int8" else None,
+                v_scales=self._value_scales[layer_idx] if self.quant == "int8" else None,
+            )
+        elif self.quant == "int8":
+            kq, ks = _quantize_kv_int8(key)
+            vq, vs = _quantize_kv_int8(value)
+            self._keys[layer_idx][:, :, start:end] = kq
+            self._values[layer_idx][:, :, start:end] = vq
+            self._key_scales[layer_idx][:, :, start:end] = ks
+            self._value_scales[layer_idx][:, :, start:end] = vs
+        else:
+            self._keys[layer_idx][:, :, start:end] = key
+            self._values[layer_idx][:, :, start:end] = value
+        return end
+
+    def get_decode_buffers(self, layer_idx: int):
+        if self.quant == "int8":
+            return (
+                self._keys[layer_idx],
+                self._values[layer_idx],
+                self._key_scales[layer_idx],
+                self._value_scales[layer_idx],
+            )
+        return self._keys[layer_idx], self._values[layer_idx], None, None
 
     # DeltaNet state interface
     def layer_state(self, layer_idx: int) -> torch.Tensor:

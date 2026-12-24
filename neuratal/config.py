@@ -119,6 +119,10 @@ class NeuratalConfig:
     # Changes memory profile only, never the math (outputs and gradients are
     # identical up to floating-point nondeterminism of the recomputed ops).
     gradient_checkpointing: bool = False
+    # Selective activation checkpointing (used when gradient_checkpointing=True):
+    # cap how many layers are checkpointed via explicit count or fraction in [0, 1].
+    num_checkpointed_layers: Optional[int] = None
+    checkpoint_ratio: Optional[float] = None
 
     # --- Output head memory controls ---
     fp32_logits: bool = False
@@ -151,7 +155,7 @@ class NeuratalConfig:
                      "rotary_dim", "cache_capacity", "logits_chunk_size",
                      "expert_hidden_dim", "shared_expert_hidden_dim",
                      "moe_layer_frequency", "rope_original_max_position_embeddings",
-                     "bos_token_id", "eos_token_id", "pad_token_id"):
+                     "num_checkpointed_layers", "bos_token_id", "eos_token_id", "pad_token_id"):
             value = getattr(self, name)
             if value is not None:
                 self._require_int(name, value)
@@ -274,6 +278,15 @@ class NeuratalConfig:
             raise ValueError(f"use_cache must be a bool, got {self.use_cache!r}")
         if not isinstance(self.gradient_checkpointing, bool):
             raise ValueError(f"gradient_checkpointing must be a bool, got {self.gradient_checkpointing!r}")
+        if self.num_checkpointed_layers is not None and not (0 <= self.num_checkpointed_layers <= self.num_hidden_layers):
+            raise ValueError(
+                f"num_checkpointed_layers must lie in [0, num_hidden_layers={self.num_hidden_layers}], "
+                f"got {self.num_checkpointed_layers}"
+            )
+        if self.checkpoint_ratio is not None:
+            r = self.checkpoint_ratio
+            if not (isinstance(r, (int, float)) and not isinstance(r, bool) and math.isfinite(r) and 0.0 <= r <= 1.0):
+                raise ValueError(f"checkpoint_ratio must be in [0.0, 1.0], got {r!r}")
         if self.cache_capacity is None:
             self.cache_capacity = self.max_position_embeddings
         if self.cache_capacity < 1:

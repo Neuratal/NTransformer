@@ -29,9 +29,10 @@ except Exception:  # pragma: no cover
 if _HAS_TRITON:
     @triton.jit
     def _w8a16_gemv_kernel(
-        X_ptr, W_ptr, S_ptr, Y_ptr,
+        X_ptr, W_ptr, S_ptr, B_ptr, Y_ptr,
         M, N, K,
         stride_xm, stride_wn, stride_ym,
+        HAS_BIAS: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
@@ -47,25 +48,32 @@ if _HAS_TRITON:
         for k_start in range(0, K, BLOCK_K):
             k_offs = k_start + tl.arange(0, BLOCK_K)
             k_mask = k_offs < K
-            x_vec = tl.load(x_row + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            x_vec = tl.load(
+                x_row + k_offs, mask=k_mask, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
             w_tile = tl.load(
                 W_ptr + n_offs[:, None] * stride_wn + k_offs[None, :],
                 mask=n_mask[:, None] & k_mask[None, :],
                 other=0,
+                eviction_policy="evict_first",
             ).to(tl.float32)
             acc += tl.sum(w_tile * x_vec[None, :], axis=1)
 
         scales = tl.load(S_ptr + n_offs, mask=n_mask, other=1.0).to(tl.float32)
         out = acc * scales
-        tl.store(Y_ptr + pid_m * stride_ym + n_offs, out, mask=n_mask)
+        if HAS_BIAS:
+            out += tl.load(B_ptr + n_offs, mask=n_mask, other=0.0).to(tl.float32)
+        tl.store(Y_ptr + pid_m * stride_ym + n_offs, out.to(Y_ptr.dtype.element_ty), mask=n_mask)
 
     @triton.jit
     def _w8a16_matmul_kernel(
-        X_ptr, W_ptr, S_ptr, Y_ptr,
+        X_ptr, W_ptr, S_ptr, B_ptr, Y_ptr,
         M, N, K,
         stride_xm, stride_xk,
         stride_wn, stride_wk,
         stride_ym, stride_yn,
+        HAS_BIAS: tl.constexpr,
+        IS_FP32: tl.constexpr,
         BLOCK_M: tl.constexpr,
         BLOCK_N: tl.constexpr,
         BLOCK_K: tl.constexpr,
@@ -85,19 +93,26 @@ if _HAS_TRITON:
                 X_ptr + m_offs[:, None] * stride_xm + k_offs[None, :] * stride_xk,
                 mask=m_mask[:, None] & k_mask[None, :],
                 other=0.0,
-            ).to(tl.float32)
-            b = tl.load(
-                W_ptr + k_offs[:, None] * stride_wk + n_offs[None, :] * stride_wn,
-                mask=k_mask[:, None] & n_mask[None, :],
+            )
+            # Load [BLOCK_N, BLOCK_K] coalesced along contiguous K dimension, then transpose
+            b_nk = tl.load(
+                W_ptr + n_offs[:, None] * stride_wn + k_offs[None, :] * stride_wk,
+                mask=n_mask[:, None] & k_mask[None, :],
                 other=0,
-            ).to(tl.float32)
-            acc += tl.dot(a, b)
+            ).to(a.dtype)
+            if IS_FP32:
+                acc += tl.dot(a, tl.trans(b_nk), input_precision="ieee")
+            else:
+                acc += tl.dot(a, tl.trans(b_nk), out_dtype=tl.float32)
 
         scales = tl.load(S_ptr + n_offs, mask=n_mask, other=1.0).to(tl.float32)
         out = acc * scales[None, :]
+        if HAS_BIAS:
+            bias = tl.load(B_ptr + n_offs, mask=n_mask, other=0.0).to(tl.float32)
+            out += bias[None, :]
         tl.store(
             Y_ptr + m_offs[:, None] * stride_ym + n_offs[None, :] * stride_yn,
-            out,
+            out.to(Y_ptr.dtype.element_ty),
             mask=m_mask[:, None] & n_mask[None, :],
         )
 
@@ -112,36 +127,43 @@ def triton_w8a16_linear(
     orig_shape = x.shape
     K = orig_shape[-1]
     N = weight_int8.size(0)
-    x_2d = x.contiguous().view(-1, K)
+    x_2d = x.reshape(-1, K) if x.is_contiguous() else x.contiguous().view(-1, K)
     M = x_2d.size(0)
 
     if _HAS_TRITON and x.is_cuda and weight_int8.is_cuda and M > 0 and N > 0 and K > 0:
         out = torch.empty((M, N), device=x.device, dtype=x.dtype)
+        has_bias = bias is not None
+        bias_t = bias if has_bias else weight_scale
         if M <= 8:
-            BLOCK_N = 64
+            BLOCK_N = 8 if N <= 1024 else 16
             BLOCK_K = 128 if K >= 128 else 64
             grid = (M, triton.cdiv(N, BLOCK_N))
             _w8a16_gemv_kernel[grid](
-                x_2d, weight_int8, weight_scale, out,
+                x_2d, weight_int8, weight_scale, bias_t, out,
                 M, N, K,
                 x_2d.stride(0), weight_int8.stride(0), out.stride(0),
+                HAS_BIAS=has_bias,
                 BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
                 num_warps=4,
             )
         else:
-            BLOCK_M, BLOCK_N, BLOCK_K = 32, 64, 32
+            BLOCK_M = 64 if M >= 32 else 16
+            BLOCK_N = 64
+            BLOCK_K = 64 if K >= 64 else 32
+            is_fp32 = x.dtype == torch.float32
             grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))
             _w8a16_matmul_kernel[grid](
-                x_2d, weight_int8, weight_scale, out,
+                x_2d, weight_int8, weight_scale, bias_t, out,
                 M, N, K,
                 x_2d.stride(0), x_2d.stride(1),
                 weight_int8.stride(0), weight_int8.stride(1),
                 out.stride(0), out.stride(1),
+                HAS_BIAS=has_bias,
+                IS_FP32=is_fp32,
                 BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
                 num_warps=4,
+                num_stages=3 if M >= 32 else 2,
             )
-        if bias is not None:
-            out = out + bias.to(out.dtype)
         return out.view(*orig_shape[:-1], N)
 
     w_deq = weight_int8.to(x.dtype) * weight_scale.to(x.dtype).unsqueeze(-1)

@@ -1,0 +1,807 @@
+{
+  "timestamp_utc": "2026-12-12T17:55:24Z",
+  "overall_verdict": "PASS",
+  "total_wall_s": 199.68,
+  "corpus": {
+    "tokenizer": "ntokenizer-0.3-256k.ntok",
+    "vocab_size": 262144,
+    "num_tokens": 1200000,
+    "sources": [
+      "enwiki_data_main_clean_enwiki_en-0001.txt",
+      "tr_wiki2_data_main_clean_wiki_tr_wiki2_tr_wiki2-0001.txt",
+      "en_books_data_main_clean_wiki_en_books_en_books-0001.txt"
+    ]
+  },
+  "configs": {
+    "moe_1b_a100m": {
+      "verdict": "PASS",
+      "checks": {
+        "train_loss_dropped": true,
+        "val_loss_dropped": true,
+        "zero_nan_inf_steps": true,
+        "healthy_grad_norms": true,
+        "lr_warmup_and_decay_verified": true,
+        "tokens_seen_exact": true,
+        "moe_experts_healthy": true,
+        "checkpoint_parity_exact": true,
+        "checkpoint_resume_ok": true,
+        "int8_kv_graph_decode_parity": true
+      },
+      "parameter_breakdown": {
+        "embedding_matrix": 16777216,
+        "input_projection": 40960,
+        "output_projection": 40960,
+        "attention": 13764378,
+        "mlp": 0,
+        "moe_router": 322560,
+        "moe_experts": 990904320,
+        "moe_shared_expert": 20643840,
+        "normalization": 18560,
+        "other": 0,
+        "total": 1042512794,
+        "active_per_token": 106658714,
+        "moe_layers": 14,
+        "num_experts": 36,
+        "top_k": 2
+      },
+      "training_config": {
+        "batch_size": 2,
+        "sequence_length": 512,
+        "grad_accum": 4,
+        "tokens_per_step": 4096,
+        "steps": 80,
+        "total_tokens": 327680,
+        "optimizer": "adamw_int8",
+        "learning_rate": 0.0006,
+        "warmup_steps": 8,
+        "min_lr_ratio": 0.1,
+        "gradient_checkpointing": true,
+        "precision": "bfloat16"
+      },
+      "training_metrics": {
+        "wall_s": 51.27,
+        "ms_per_step": 640.82,
+        "tokens_per_sec": 6391.9,
+        "peak_vram_mib": 6214.84,
+        "tokens_seen": 327680,
+        "skipped_nonfinite_steps": 0,
+        "loss_curve": [
+          {
+            "step": 1,
+            "loss": 12.4798
+          },
+          {
+            "step": 21,
+            "loss": 10.0866
+          },
+          {
+            "step": 41,
+            "loss": 9.6422
+          },
+          {
+            "step": 60,
+            "loss": 9.5491
+          },
+          {
+            "step": 80,
+            "loss": 9.7139
+          }
+        ],
+        "grad_norm_stats": {
+          "min": 0.634,
+          "median": 1.208,
+          "max": 5.127,
+          "final": 0.729
+        },
+        "lr_schedule": {
+          "step_1_lr": 0.00015,
+          "peak_lr": 0.0006,
+          "peak_step": 7,
+          "final_lr": 6e-05
+        },
+        "moe_health": {
+          "num_experts": 36,
+          "active_experts_min": 36,
+          "active_experts_mean": 36.0,
+          "active_experts_final": 36,
+          "imbalance_median": 3.38,
+          "imbalance_final": 3.77,
+          "dropped_tokens": 0,
+          "final_aux_loss": 0.0,
+          "final_router_z_loss": 0.002048549707978964
+        }
+      },
+      "validation": {
+        "val_loss_before": 12.4801,
+        "val_ppl_before": 263046.66,
+        "val_loss_after": 8.8052,
+        "val_ppl_after": 6668.53,
+        "delta_val_loss": -3.6749
+      },
+      "checkpoint_and_resume": {
+        "save_load_max_abs_logit_diff": 0.0,
+        "resume_steps_completed": 82,
+        "resume_tokens_seen": 335872,
+        "resume_skipped_steps": 0,
+        "resume_ok": true
+      },
+      "post_training_inference": {
+        "kv_cache_quant": "int8",
+        "prompt_text": "The quick brown fox jumps over the lazy dog while",
+        "prompt_tokens": 10,
+        "generated_token_ids": [
+          10,
+          10,
+          10,
+          10,
+          10,
+          312,
+          10,
+          312,
+          10,
+          312,
+          10,
+          312,
+          10,
+          312,
+          10,
+          312,
+          10,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312
+        ],
+        "generated_text_preview": "\n\n\n\n\n the\n the\n the\n the\n the\n the\n the the the the the the the the the the the the the the the",
+        "finite_logits": true,
+        "eager_vs_graph_match": true,
+        "eager_e2e_tok_s": 112.26,
+        "graph_e2e_tok_s": 295.65,
+        "peak_infer_vram_mib": 4026.26
+      }
+    },
+    "moe_500m_a50m": {
+      "verdict": "PASS",
+      "checks": {
+        "train_loss_dropped": true,
+        "val_loss_dropped": true,
+        "zero_nan_inf_steps": true,
+        "healthy_grad_norms": true,
+        "lr_warmup_and_decay_verified": true,
+        "tokens_seen_exact": true,
+        "moe_experts_healthy": true,
+        "checkpoint_parity_exact": true,
+        "checkpoint_resume_ok": true,
+        "int8_kv_graph_decode_parity": true
+      },
+      "parameter_breakdown": {
+        "embedding_matrix": 16777216,
+        "input_projection": 32768,
+        "output_projection": 32768,
+        "attention": 6554898,
+        "mlp": 0,
+        "moe_router": 184320,
+        "moe_experts": 477757440,
+        "moe_shared_expert": 2949120,
+        "normalization": 10752,
+        "other": 0,
+        "total": 504299282,
+        "active_per_token": 53083922,
+        "moe_layers": 10,
+        "num_experts": 36,
+        "top_k": 2
+      },
+      "training_config": {
+        "batch_size": 2,
+        "sequence_length": 512,
+        "grad_accum": 4,
+        "tokens_per_step": 4096,
+        "steps": 100,
+        "total_tokens": 409600,
+        "optimizer": "adamw_int8",
+        "learning_rate": 0.0006,
+        "warmup_steps": 10,
+        "min_lr_ratio": 0.1,
+        "gradient_checkpointing": true,
+        "precision": "bfloat16"
+      },
+      "training_metrics": {
+        "wall_s": 31.54,
+        "ms_per_step": 315.39,
+        "tokens_per_sec": 12986.9,
+        "peak_vram_mib": 3036.09,
+        "tokens_seen": 409600,
+        "skipped_nonfinite_steps": 0,
+        "loss_curve": [
+          {
+            "step": 1,
+            "loss": 12.4764
+          },
+          {
+            "step": 26,
+            "loss": 10.179
+          },
+          {
+            "step": 51,
+            "loss": 9.5886
+          },
+          {
+            "step": 75,
+            "loss": 9.1466
+          },
+          {
+            "step": 100,
+            "loss": 8.9423
+          }
+        ],
+        "grad_norm_stats": {
+          "min": 0.527,
+          "median": 0.99,
+          "max": 13.363,
+          "final": 0.707
+        },
+        "lr_schedule": {
+          "step_1_lr": 0.00012,
+          "peak_lr": 0.0006,
+          "peak_step": 9,
+          "final_lr": 6e-05
+        },
+        "moe_health": {
+          "num_experts": 36,
+          "active_experts_min": 36,
+          "active_experts_mean": 36.0,
+          "active_experts_final": 36,
+          "imbalance_median": 3.57,
+          "imbalance_final": 3.12,
+          "dropped_tokens": 0,
+          "final_aux_loss": 0.0,
+          "final_router_z_loss": 0.0013784767361357808
+        }
+      },
+      "validation": {
+        "val_loss_before": 12.4754,
+        "val_ppl_before": 261813.72,
+        "val_loss_after": 8.7428,
+        "val_ppl_after": 6265.34,
+        "delta_val_loss": -3.7326
+      },
+      "checkpoint_and_resume": {
+        "save_load_max_abs_logit_diff": 0.0,
+        "resume_steps_completed": 102,
+        "resume_tokens_seen": 417792,
+        "resume_skipped_steps": 0,
+        "resume_ok": true
+      },
+      "post_training_inference": {
+        "kv_cache_quant": "int8",
+        "prompt_text": "The quick brown fox jumps over the lazy dog while",
+        "prompt_tokens": 10,
+        "generated_token_ids": [
+          312,
+          10,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312
+        ],
+        "generated_text_preview": " the\n the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the",
+        "finite_logits": true,
+        "eager_vs_graph_match": true,
+        "eager_e2e_tok_s": 155.52,
+        "graph_e2e_tok_s": 470.06,
+        "peak_infer_vram_mib": 1944.51
+      }
+    },
+    "moe_370m_a37m": {
+      "verdict": "PASS",
+      "checks": {
+        "train_loss_dropped": true,
+        "val_loss_dropped": true,
+        "zero_nan_inf_steps": true,
+        "healthy_grad_norms": true,
+        "lr_warmup_and_decay_verified": true,
+        "tokens_seen_exact": true,
+        "moe_experts_healthy": true,
+        "checkpoint_parity_exact": true,
+        "checkpoint_resume_ok": true,
+        "int8_kv_graph_decode_parity": true
+      },
+      "parameter_breakdown": {
+        "embedding_matrix": 16777216,
+        "input_projection": 24576,
+        "output_projection": 24576,
+        "attention": 3933458,
+        "mlp": 0,
+        "moe_router": 153600,
+        "moe_experts": 353894400,
+        "moe_shared_expert": 0,
+        "normalization": 8064,
+        "other": 0,
+        "total": 374815890,
+        "active_per_token": 38616210,
+        "moe_layers": 10,
+        "num_experts": 40,
+        "top_k": 2
+      },
+      "training_config": {
+        "batch_size": 4,
+        "sequence_length": 512,
+        "grad_accum": 2,
+        "tokens_per_step": 4096,
+        "steps": 120,
+        "total_tokens": 491520,
+        "optimizer": "adamw",
+        "learning_rate": 0.0008,
+        "warmup_steps": 12,
+        "min_lr_ratio": 0.1,
+        "gradient_checkpointing": false,
+        "precision": "bfloat16"
+      },
+      "training_metrics": {
+        "wall_s": 20.58,
+        "ms_per_step": 171.52,
+        "tokens_per_sec": 23880.6,
+        "peak_vram_mib": 3492.11,
+        "tokens_seen": 491520,
+        "skipped_nonfinite_steps": 0,
+        "loss_curve": [
+          {
+            "step": 1,
+            "loss": 12.4809
+          },
+          {
+            "step": 31,
+            "loss": 9.5633
+          },
+          {
+            "step": 61,
+            "loss": 8.8638
+          },
+          {
+            "step": 90,
+            "loss": 8.7343
+          },
+          {
+            "step": 120,
+            "loss": 8.7159
+          }
+        ],
+        "grad_norm_stats": {
+          "min": 0.41,
+          "median": 0.754,
+          "max": 3.742,
+          "final": 0.823
+        },
+        "lr_schedule": {
+          "step_1_lr": 0.0001333,
+          "peak_lr": 0.0008,
+          "peak_step": 11,
+          "final_lr": 8e-05
+        },
+        "moe_health": {
+          "num_experts": 40,
+          "active_experts_min": 38,
+          "active_experts_mean": 39.9,
+          "active_experts_final": 40,
+          "imbalance_median": 3.52,
+          "imbalance_final": 3.99,
+          "dropped_tokens": 0,
+          "final_aux_loss": 0.0,
+          "final_router_z_loss": 0.0015458458801731467
+        }
+      },
+      "validation": {
+        "val_loss_before": 12.4793,
+        "val_ppl_before": 262830.7,
+        "val_loss_after": 8.6787,
+        "val_ppl_after": 5876.51,
+        "delta_val_loss": -3.8006
+      },
+      "checkpoint_and_resume": {
+        "save_load_max_abs_logit_diff": 0.0,
+        "resume_steps_completed": 122,
+        "resume_tokens_seen": 499712,
+        "resume_skipped_steps": 0,
+        "resume_ok": true
+      },
+      "post_training_inference": {
+        "kv_cache_quant": "int8",
+        "prompt_text": "The quick brown fox jumps over the lazy dog while",
+        "prompt_tokens": 10,
+        "generated_token_ids": [
+          312,
+          312,
+          312,
+          10,
+          312,
+          10,
+          312,
+          10,
+          312,
+          10,
+          312,
+          10,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312
+        ],
+        "generated_text_preview": " the the the\n the\n the\n the\n the\n the the the the the the the the the the the the the the the the the the the the",
+        "finite_logits": true,
+        "eager_vs_graph_match": true,
+        "eager_e2e_tok_s": 171.44,
+        "graph_e2e_tok_s": 537.67,
+        "peak_infer_vram_mib": 1480.58
+      }
+    },
+    "moe_280m_a28m": {
+      "verdict": "PASS",
+      "checks": {
+        "train_loss_dropped": true,
+        "val_loss_dropped": true,
+        "zero_nan_inf_steps": true,
+        "healthy_grad_norms": true,
+        "lr_warmup_and_decay_verified": true,
+        "tokens_seen_exact": true,
+        "moe_experts_healthy": true,
+        "checkpoint_parity_exact": true,
+        "checkpoint_resume_ok": true,
+        "int8_kv_graph_decode_parity": true
+      },
+      "parameter_breakdown": {
+        "embedding_matrix": 8388608,
+        "input_projection": 12288,
+        "output_projection": 12288,
+        "attention": 3933458,
+        "mlp": 0,
+        "moe_router": 138240,
+        "moe_experts": 265420800,
+        "moe_shared_expert": 1474560,
+        "normalization": 8064,
+        "other": 0,
+        "total": 279388306,
+        "active_per_token": 28713106,
+        "moe_layers": 10,
+        "num_experts": 36,
+        "top_k": 2
+      },
+      "training_config": {
+        "batch_size": 4,
+        "sequence_length": 512,
+        "grad_accum": 2,
+        "tokens_per_step": 4096,
+        "steps": 120,
+        "total_tokens": 491520,
+        "optimizer": "muon",
+        "learning_rate": 0.0008,
+        "warmup_steps": 12,
+        "min_lr_ratio": 0.1,
+        "gradient_checkpointing": false,
+        "precision": "bfloat16"
+      },
+      "training_metrics": {
+        "wall_s": 30.19,
+        "ms_per_step": 251.6,
+        "tokens_per_sec": 16279.8,
+        "peak_vram_mib": 3363.59,
+        "tokens_seen": 491520,
+        "skipped_nonfinite_steps": 0,
+        "loss_curve": [
+          {
+            "step": 1,
+            "loss": 12.4761
+          },
+          {
+            "step": 31,
+            "loss": 10.1087
+          },
+          {
+            "step": 61,
+            "loss": 8.8687
+          },
+          {
+            "step": 90,
+            "loss": 8.7423
+          },
+          {
+            "step": 120,
+            "loss": 8.7216
+          }
+        ],
+        "grad_norm_stats": {
+          "min": 0.323,
+          "median": 1.074,
+          "max": 5.33,
+          "final": 1.137
+        },
+        "lr_schedule": {
+          "step_1_lr": 0.0001333,
+          "peak_lr": 0.0008,
+          "peak_step": 11,
+          "final_lr": 8e-05
+        },
+        "moe_health": {
+          "num_experts": 36,
+          "active_experts_min": 36,
+          "active_experts_mean": 36.0,
+          "active_experts_final": 36,
+          "imbalance_median": 3.76,
+          "imbalance_final": 2.45,
+          "dropped_tokens": 0,
+          "final_aux_loss": 0.0,
+          "final_router_z_loss": 0.0012262341333553195
+        }
+      },
+      "validation": {
+        "val_loss_before": 12.4764,
+        "val_ppl_before": 262068.85,
+        "val_loss_after": 8.6514,
+        "val_ppl_after": 5718.32,
+        "delta_val_loss": -3.825
+      },
+      "checkpoint_and_resume": {
+        "save_load_max_abs_logit_diff": 0.0,
+        "resume_steps_completed": 122,
+        "resume_tokens_seen": 499712,
+        "resume_skipped_steps": 0,
+        "resume_ok": true
+      },
+      "post_training_inference": {
+        "kv_cache_quant": "int8",
+        "prompt_text": "The quick brown fox jumps over the lazy dog while",
+        "prompt_tokens": 10,
+        "generated_token_ids": [
+          10,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312
+        ],
+        "generated_text_preview": "\n the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the",
+        "finite_logits": true,
+        "eager_vs_graph_match": true,
+        "eager_e2e_tok_s": 134.4,
+        "graph_e2e_tok_s": 429.19,
+        "peak_infer_vram_mib": 1089.23
+      }
+    },
+    "moe_220m_a22m": {
+      "verdict": "PASS",
+      "checks": {
+        "train_loss_dropped": true,
+        "val_loss_dropped": true,
+        "zero_nan_inf_steps": true,
+        "healthy_grad_norms": true,
+        "lr_warmup_and_decay_verified": true,
+        "tokens_seen_exact": true,
+        "moe_experts_healthy": true,
+        "checkpoint_parity_exact": true,
+        "checkpoint_resume_ok": true,
+        "int8_kv_graph_decode_parity": true
+      },
+      "parameter_breakdown": {
+        "embedding_matrix": 16777216,
+        "input_projection": 16384,
+        "output_projection": 16384,
+        "attention": 1573902,
+        "mlp": 0,
+        "moe_router": 131072,
+        "moe_experts": 201326592,
+        "moe_shared_expert": 0,
+        "normalization": 4352,
+        "other": 0,
+        "total": 219845902,
+        "active_per_token": 24810766,
+        "moe_layers": 8,
+        "num_experts": 64,
+        "top_k": 2
+      },
+      "training_config": {
+        "batch_size": 4,
+        "sequence_length": 512,
+        "grad_accum": 2,
+        "tokens_per_step": 4096,
+        "steps": 120,
+        "total_tokens": 491520,
+        "optimizer": "adamw",
+        "learning_rate": 0.0008,
+        "warmup_steps": 12,
+        "min_lr_ratio": 0.1,
+        "gradient_checkpointing": false,
+        "precision": "bfloat16"
+      },
+      "training_metrics": {
+        "wall_s": 11.89,
+        "ms_per_step": 99.06,
+        "tokens_per_sec": 41349.0,
+        "peak_vram_mib": 2024.15,
+        "tokens_seen": 491520,
+        "skipped_nonfinite_steps": 0,
+        "loss_curve": [
+          {
+            "step": 1,
+            "loss": 12.4756
+          },
+          {
+            "step": 31,
+            "loss": 9.6435
+          },
+          {
+            "step": 61,
+            "loss": 8.8623
+          },
+          {
+            "step": 90,
+            "loss": 8.7324
+          },
+          {
+            "step": 120,
+            "loss": 8.7137
+          }
+        ],
+        "grad_norm_stats": {
+          "min": 0.298,
+          "median": 0.701,
+          "max": 2.171,
+          "final": 0.796
+        },
+        "lr_schedule": {
+          "step_1_lr": 0.0001333,
+          "peak_lr": 0.0008,
+          "peak_step": 11,
+          "final_lr": 8e-05
+        },
+        "moe_health": {
+          "num_experts": 64,
+          "active_experts_min": 54,
+          "active_experts_mean": 62.9,
+          "active_experts_final": 64,
+          "imbalance_median": 5.69,
+          "imbalance_final": 3.56,
+          "dropped_tokens": 0,
+          "final_aux_loss": 0.0,
+          "final_router_z_loss": 0.0018585226498544216
+        }
+      },
+      "validation": {
+        "val_loss_before": 12.48,
+        "val_ppl_before": 263018.46,
+        "val_loss_after": 8.6913,
+        "val_ppl_after": 5950.74,
+        "delta_val_loss": -3.7887
+      },
+      "checkpoint_and_resume": {
+        "save_load_max_abs_logit_diff": 0.0,
+        "resume_steps_completed": 122,
+        "resume_tokens_seen": 499712,
+        "resume_skipped_steps": 0,
+        "resume_ok": true
+      },
+      "post_training_inference": {
+        "kv_cache_quant": "int8",
+        "prompt_text": "The quick brown fox jumps over the lazy dog while",
+        "prompt_tokens": 10,
+        "generated_token_ids": [
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312,
+          312
+        ],
+        "generated_text_preview": " the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the the",
+        "finite_logits": true,
+        "eager_vs_graph_match": true,
+        "eager_e2e_tok_s": 181.3,
+        "graph_e2e_tok_s": 650.62,
+        "peak_infer_vram_mib": 858.94
+      }
+    }
+  }
+}

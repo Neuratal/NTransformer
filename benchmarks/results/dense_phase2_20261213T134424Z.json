@@ -1,0 +1,26 @@
+{
+  "timestamp_utc": "2026-12-13T13:44:23Z",
+  "hardware": {
+    "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "total_vram_gib": 7.625,
+    "torch": "2.15.0+cu132",
+    "cuda": "13.2"
+  },
+  "protocol": {
+    "batch_size": 8,
+    "seq_len": 512,
+    "grad_accum": 1,
+    "tokens_per_step": 4096,
+    "optimizer": "adamw_int8",
+    "precision": "bfloat16",
+    "gradient_checkpointing": false,
+    "timed_steps_per_run": 50,
+    "runs": 3,
+    "vram_limit_gib": 6.8
+  },
+  "configs": {
+    "dense_75m": {
+      "error": "too many values to unpack (expected 2)"
+    }
+  }
+}

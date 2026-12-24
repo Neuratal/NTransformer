@@ -1,0 +1,45 @@
+{
+  "snapshot_version": "2.0.0-candidate",
+  "saved_at_utc": "2026-12-16T15:36:41Z",
+  "machine": {
+    "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "gpu_compute_capability": [
+      8,
+      9
+    ],
+    "gpu_sm_count": 24,
+    "gpu_total_vram_bytes": 8186822656,
+    "l2_bytes": 33554432,
+    "cpu": "12th Gen Intel(R) Core(TM) i7-12700H",
+    "cpu_threads": 14,
+    "ram_total_bytes": 15679787008,
+    "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43"
+  },
+  "python": "3.14.4",
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "triton": "3.9.0",
+  "nvidia_smi_note": "RTX 4060 Laptop: 70 W configured cap with Dynamic Boost up to 105 W; no thermal throttle observed (~68 C under load)",
+  "roofline": {
+    "environment": {
+      "gpu": "NVIDIA GeForce RTX 4060 Laptop GPU",
+      "sm_count": 24,
+      "l2_bytes": 33554432,
+      "vram_bytes": 8186822656,
+      "python": "3.14.4",
+      "torch": "2.15.0+cu132",
+      "cuda": "13.2",
+      "cpu": "unknown",
+      "cpu_count": 14,
+      "os": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+      "date_utc": "2026-12-16T15:13:37Z"
+    },
+    "copy_gbs": 223.8,
+    "add_gbs": 228.0,
+    "sum_gbs": 248.6,
+    "mm_bf16_4096x4096x4096_tflops": 50.4,
+    "mm_bf16_8192x8192x2048_tflops": 46.8
+  },
+  "measurement_protocol": "B=8, T=512, bf16 autocast, grad_accum=1, real NTokenizer v0.3 corpus 1.2M tokens, 4 warmup + 10 measured steps, whole-step wall with sync, median of 2 repeats; phases via CUDA events",
+  "n_param_tensors_note": "see benchmark_results/baseline.json"
+}

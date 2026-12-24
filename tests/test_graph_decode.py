@@ -119,3 +119,45 @@ class TestEosAndStopping:
         a = generate(model, ids, max_new_tokens=8, eos_token_id=eos_id)
         b = generate(model, ids, max_new_tokens=8, eos_token_id=eos_id, experimental_cuda_graphs=True)
         assert torch.equal(a, b)
+
+
+class TestExtendedGraphArchitectures:
+    def test_int8_kv_cache_graph_decode_matches_eager(self):
+        model = make_model(dtype="bfloat16", kv_cache_quant="int8")
+        ids = torch.randint(0, V, (1, 16), device="cuda")
+        out_eager = generate(model, ids, max_new_tokens=12)
+        out_graph = generate(model, ids, max_new_tokens=12, experimental_cuda_graphs=True)
+        assert torch.equal(out_eager, out_graph)
+
+    def test_moe_with_value_residual_graph_decode_matches_eager(self):
+        torch.manual_seed(0)
+        cfg = NeuratalConfig(
+            hidden_size=128, num_attention_heads=4, num_key_value_heads=2,
+            intermediate_size=256, embedding_size=32, num_hidden_layers=4,
+            num_experts=6, num_experts_per_token=2, expert_hidden_dim=256,
+            shared_expert=True, shared_expert_hidden_dim=64,
+            router_type="sigmoid_topk", router_load_balancing="aux_free",
+            qk_norm=True, use_value_residual=True, dtype="bfloat16",
+        )
+        model = NeuratalModel(cfg).to("cuda").eval()
+        ids = torch.randint(0, V, (1, 16), device="cuda")
+        out_eager = generate(model, ids, max_new_tokens=12)
+        out_graph = generate(model, ids, max_new_tokens=12, experimental_cuda_graphs=True)
+        assert torch.equal(out_eager, out_graph)
+
+    def test_hybrid_frontier_graph_decode_matches_eager(self):
+        torch.manual_seed(0)
+        cfg = NeuratalConfig(
+            hidden_size=128, num_attention_heads=4, num_key_value_heads=2,
+            intermediate_size=256, embedding_size=32, num_hidden_layers=4,
+            attention_type="hybrid", hybrid_gdn_ratio=3,
+            num_residual_streams=2, mhc_sinkhorn_iters=6,
+            qk_norm=True, use_value_residual=True,
+            attn_logit_softcap=50.0, final_logit_softcap=30.0,
+            dtype="bfloat16",
+        )
+        model = NeuratalModel(cfg).to("cuda").eval()
+        ids = torch.randint(0, V, (1, 16), device="cuda")
+        out_eager = generate(model, ids, max_new_tokens=12)
+        out_graph = generate(model, ids, max_new_tokens=12, experimental_cuda_graphs=True)
+        assert torch.equal(out_eager, out_graph)

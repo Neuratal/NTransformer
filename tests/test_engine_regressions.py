@@ -271,3 +271,38 @@ def test_cuda_rng_restore_exact(tmp_path):
     torch.cuda.manual_seed_all(999)
     resume_training_checkpoint(opt, sched, tmp_path / "ckpt")
     assert torch.equal(torch.cuda.get_rng_state().cpu(), a.cpu())
+
+
+def test_engine_latency_guards_restore_global_state():
+    import gc
+    import os
+    from neuratal.training.engine import _hybrid_pcore_affinity, _tf32_context, _training_gc_context
+
+    orig_gc = gc.isenabled()
+    orig_aff = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
+    orig_prec = torch.get_float32_matmul_precision() if hasattr(torch, "get_float32_matmul_precision") else None
+
+    with _tf32_context(True), _hybrid_pcore_affinity(True), _training_gc_context(True):
+        if orig_gc:
+            assert not gc.isenabled()
+
+    assert gc.isenabled() == orig_gc
+    if orig_aff is not None:
+        assert os.sched_getaffinity(0) == orig_aff
+    if orig_prec is not None:
+        assert torch.get_float32_matmul_precision() == orig_prec
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for stream prefetch")
+def test_cuda_prefetch_iterator_epoch_wrap():
+    from neuratal.training.data import SyntheticTokenDataset
+    from neuratal.training.engine import _CUDAPrefetchIterator
+    from torch.utils.data import DataLoader
+    from neuratal.training.data import collate
+
+    ds = SyntheticTokenDataset(4, 8, vocab_size=256, seed=11)
+    dl = DataLoader(ds, batch_size=2, shuffle=False, collate_fn=collate, drop_last=True, pin_memory=True)
+    pref = _CUDAPrefetchIterator(iter(dl), "cuda", reset_fn=lambda: iter(dl))
+    batches = [next(pref) for _ in range(5)]
+    assert len(batches) == 5
+    assert all(b["input_ids"].device.type == "cuda" and b["input_ids"].shape == (2, 8) for b in batches)

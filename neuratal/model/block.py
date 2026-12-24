@@ -70,12 +70,19 @@ class NeuratalBlock(nn.Module):
         rotary_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         v0: torch.Tensor | None = None,
         return_v0: bool = False,
+        residual_delta: torch.Tensor | None = None,
+        return_residual_delta: bool = False,
     ):
         """Run the block."""
         if self.mhc_attn is not None:
             attn_in, h_post_a, h_res_a = self.mhc_attn.pre(hidden_states)
+            attn_normed = self.attention_norm(attn_in)
+        elif residual_delta is not None:
+            attn_normed, hidden_states = triton_fused_add_rmsnorm(
+                residual_delta, hidden_states, self.attention_norm.weight, self.attention_norm.eps
+            )
         else:
-            attn_in = hidden_states
+            attn_normed = self.attention_norm(hidden_states)
 
         attn_kwargs = {"past_key_values": past_key_values, "layer_idx": self.layer_idx}
         v0_out = None
@@ -83,7 +90,7 @@ class NeuratalBlock(nn.Module):
             attn_kwargs["rotary_cos_sin"] = rotary_cos_sin
             attn_kwargs["v0"] = v0
             attn_kwargs["return_v0"] = return_v0
-        attn_res = self.attn(self.attention_norm(attn_in), positions, **attn_kwargs)
+        attn_res = self.attn(attn_normed, positions, **attn_kwargs)
         if return_v0 and isinstance(attn_res, tuple):
             attn_out, v0_out = attn_res
         else:
@@ -108,19 +115,42 @@ class NeuratalBlock(nn.Module):
 
         stats: MoEStats | None = None
         if self.is_moe:
-            mlp_out, stats = self.mlp(
-                mlp_normed,
-                compute_aux=return_aux,
-                token_mask=token_mask,
-            )
+            if (
+                not return_aux
+                and not self.training
+                and token_mask is None
+                and mlp_normed.size(0) == 1
+                and mlp_normed.size(1) == 1
+                and self.mlp._can_use_triton_decode_1tok(mlp_normed)
+            ):
+                mlp_out = self.mlp.forward_decode_1tok(mlp_normed)
+            else:
+                mlp_out, stats = self.mlp(
+                    mlp_normed,
+                    compute_aux=return_aux,
+                    token_mask=token_mask,
+                    need_stats=return_aux,
+                )
         else:
             mlp_out = self.mlp(mlp_normed)
         if self.hidden_dropout > 0.0 and self.training:
             mlp_out = F.dropout(mlp_out, p=self.hidden_dropout, training=True)
+        out_delta: torch.Tensor | None = None
         if self.mhc_mlp is not None:
             hidden_states = self.mhc_mlp.post(hidden_states, mlp_out, h_post_m, h_res_m)
+        elif return_residual_delta:
+            out_delta = mlp_out
         else:
             hidden_states = hidden_states + mlp_out
+
+        if return_residual_delta:
+            if return_aux and return_v0:
+                return hidden_states, out_delta, stats, v0_out
+            if return_aux:
+                return hidden_states, out_delta, stats
+            if return_v0:
+                return hidden_states, out_delta, v0_out
+            return hidden_states, out_delta
 
         if return_aux and return_v0:
             return hidden_states, stats, v0_out

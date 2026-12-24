@@ -45,6 +45,16 @@ import torch.nn.functional as F
 from torch import nn
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.moe_grouped import (
+    _HAS_TRITON,
+    _dtype_code,
+    can_use_triton_grouped_moe,
+    triton_grouped_linear,
+    triton_grouped_w8a16_linear,
+    triton_moe_decode_single,
+    weights_support_triton_grouped_moe,
+)
+from neuratal.kernels.swiglu import triton_swiglu
 from neuratal.model.mlp import SwiGLU
 
 
@@ -119,6 +129,9 @@ class MoEFFN(nn.Module):
         self._slice_top_k: Optional[int] = None
         self._slice_expert_hidden: Optional[int] = None
         self._slice_shared_hidden: Optional[int] = None
+        self._w_ptrs_cache: dict[tuple, torch.Tensor] = {}
+        self._ones_scalar_cache: dict[torch.device, torch.Tensor] = {}
+        self._weight_lists_cache: Optional[tuple[int, int, int, list[torch.Tensor], list[torch.Tensor], bool]] = None
         self.experts = nn.ModuleList(
             SwiGLU(config, intermediate_size=self.expert_hidden_dim)
             for _ in range(self.num_experts)
@@ -146,6 +159,7 @@ class MoEFFN(nn.Module):
         *,
         compute_aux: bool = True,
         token_mask: Optional[torch.Tensor] = None,
+        need_stats: bool = True,
     ) -> tuple[torch.Tensor, Optional[MoEStats]]:
         """Apply routed experts.
 
@@ -179,7 +193,7 @@ class MoEFFN(nn.Module):
             valid_index = torch.nonzero(valid, as_tuple=False).squeeze(1)
             routed = flat.index_select(0, valid_index)
 
-        routed_out, stats = self._forward_tokens(routed, compute_aux=compute_aux)
+        routed_out, stats = self._forward_tokens(routed, compute_aux=compute_aux, need_stats=need_stats)
 
         if valid_index is None:
             out = routed_out
@@ -189,10 +203,85 @@ class MoEFFN(nn.Module):
             out = flat.new_zeros((flat.size(0), hidden)).index_copy(0, valid_index, routed_out)
         return out.reshape(batch, seq, hidden), stats
 
+    def _get_weight_ptrs(self, tag: str, weights: list[torch.Tensor]) -> torch.Tensor:
+        ptrs_tuple = tuple(w.data_ptr() for w in weights)
+        key = (tag, weights[0].device, ptrs_tuple)
+        cached = self._w_ptrs_cache.get(key)
+        if cached is None or cached.is_inference():
+            # Allocate outside inference_mode so cached pointer tables stay usable
+            # if inference/eval runs before autograd training on the same module.
+            with torch.inference_mode(False):
+                cached = torch.tensor(ptrs_tuple, device=weights[0].device, dtype=torch.int64)
+            if len(self._w_ptrs_cache) > 8:
+                self._w_ptrs_cache.clear()
+            self._w_ptrs_cache[key] = cached
+        return cached
+
+    def _can_use_triton_decode_1tok(self, x: torch.Tensor) -> bool:
+        if not (_HAS_TRITON and x.is_cuda and self.capacity_factor is None and self._slice_expert_hidden is None):
+            return False
+        if x.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+            return False
+        e0 = self.experts[0]
+        if hasattr(e0.gate_up_proj, "weight_int8"):
+            return e0.gate_up_proj.weight_scale.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        return e0.gate_up_proj.weight.dtype in (torch.float32, torch.bfloat16, torch.float16)
+
+    def _run_triton_decode_1tok(self, x_2d: torch.Tensor, topk_indices_1d: torch.Tensor, topk_weights_1d: torch.Tensor, E_eff: int) -> torch.Tensor:
+        e0 = self.experts[0]
+        is_int8 = hasattr(e0.gate_up_proj, "weight_int8")
+        if is_int8:
+            gu_w = [self.experts[e].gate_up_proj.weight_int8 for e in range(E_eff)]
+            gu_s = [self.experts[e].gate_up_proj.weight_scale for e in range(E_eff)]
+            dn_w = [self.experts[e].down_proj.weight_int8 for e in range(E_eff)]
+            dn_s = [self.experts[e].down_proj.weight_scale for e in range(E_eff)]
+            gu_ptrs = self._get_weight_ptrs("gu_i8", gu_w)
+            gu_sptrs = self._get_weight_ptrs("gu_sc", gu_s)
+            dn_ptrs = self._get_weight_ptrs("dn_i8", dn_w)
+            dn_sptrs = self._get_weight_ptrs("dn_sc", dn_s)
+            w_code = _dtype_code(e0.gate_up_proj.weight_scale.dtype)
+        else:
+            gu_w = [self.experts[e].gate_up_proj.weight for e in range(E_eff)]
+            dn_w = [self.experts[e].down_proj.weight for e in range(E_eff)]
+            gu_ptrs = self._get_weight_ptrs("gu", gu_w)
+            dn_ptrs = self._get_weight_ptrs("dn", dn_w)
+            gu_sptrs = None
+            dn_sptrs = None
+            w_code = _dtype_code(e0.gate_up_proj.weight.dtype)
+
+        out = triton_moe_decode_single(
+            x_2d, topk_indices_1d, topk_weights_1d,
+            gu_ptrs, dn_ptrs,
+            H=self.hidden_size, I=self.expert_hidden_dim,
+            is_int8=is_int8, w_code=w_code,
+            gu_scale_ptrs=gu_sptrs, dn_scale_ptrs=dn_sptrs,
+        )
+        if self.shared_expert is not None:
+            out = out + self.shared_expert(x_2d)
+        return out
+
+    def forward_decode_1tok(self, x: torch.Tensor) -> torch.Tensor:
+        """Zero-sync single-token MoE forward (CUDA-graph capturable, no MoEStats)."""
+        x_2d = x.reshape(1, self.hidden_size)
+        E_eff = self._slice_num_experts if self._slice_num_experts is not None else self.num_experts
+        k_eff = min(self._slice_top_k if self._slice_top_k is not None else self.top_k, E_eff)
+        router_w = self.router.weight[:E_eff].float() if E_eff < self.num_experts else self.router.weight.float()
+        logits = F.linear(x_2d.float(), router_w)
+        probs = torch.sigmoid(logits) if self.router_type == "sigmoid_topk" else torch.softmax(logits, dim=-1)
+        if self.expert_bias is not None:
+            bias_w = self.expert_bias[:E_eff].float() if E_eff < self.num_experts else self.expert_bias.float()
+            _, topk_indices = torch.topk(probs + bias_w.unsqueeze(0), k_eff, dim=-1)
+            topk_weights = torch.gather(probs, dim=-1, index=topk_indices)
+        else:
+            topk_weights, topk_indices = torch.topk(probs, k_eff, dim=-1)
+        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        out = self._run_triton_decode_1tok(x_2d, topk_indices[0], topk_weights[0], E_eff)
+        return out.reshape(1, 1, self.hidden_size)
+
     # ------------------------------------------------------------------
     def _forward_tokens(
-        self, x: torch.Tensor, *, compute_aux: bool
-    ) -> tuple[torch.Tensor, MoEStats]:
+        self, x: torch.Tensor, *, compute_aux: bool, need_stats: bool = True
+    ) -> tuple[torch.Tensor, Optional[MoEStats]]:
         num_tokens = x.size(0)
         device = x.device
         E_eff = self._slice_num_experts if self._slice_num_experts is not None else self.num_experts
@@ -212,7 +301,10 @@ class MoEFFN(nn.Module):
             return zeros, stats
 
         # --- router (always fp32) ---
-        router_w = self.router.weight[:E_eff].float() if E_eff < self.num_experts else self.router.weight.float()
+        if hasattr(self.router, "weight_int8"):
+            router_w = self.router.weight[:E_eff].float() if E_eff < self.num_experts else self.router.weight.float()
+        else:
+            router_w = self.router.weight[:E_eff].float() if E_eff < self.num_experts else self.router.weight.float()
         logits = F.linear(x.float(), router_w)  # [N, E_eff]
         if self.router_type == "sigmoid_topk":
             probs = torch.sigmoid(logits)
@@ -229,16 +321,22 @@ class MoEFFN(nn.Module):
         # Normalize the selected gates to sum to one. Top-1 becomes exactly 1.
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
-        # Single-token fast path (avoids bincount/argsort/host-sync during decode)
+        # Single-token fast path (zero host-sync Triton path on CUDA)
         if num_tokens == 1 and self.capacity_factor is None:
-            idx_list = topk_indices[0].tolist()
-            w_row = topk_weights[0]
-            out = None
-            for k_i, e_idx in enumerate(idx_list):
-                e_out = self.experts[e_idx](x) * w_row[k_i].to(x.dtype)
-                out = e_out if out is None else (out + e_out)
-            if self.shared_expert is not None:
-                out = out + self.shared_expert(x)
+            if self._can_use_triton_decode_1tok(x):
+                out = self._run_triton_decode_1tok(x, topk_indices[0], topk_weights[0], E_eff)
+            else:
+                idx_list = topk_indices[0].tolist()
+                w_row = topk_weights[0]
+                out = None
+                for k_i, e_idx in enumerate(idx_list):
+                    e_out = self.experts[e_idx](x) * w_row[k_i].to(x.dtype)
+                    out = e_out if out is None else (out + e_out)
+                if self.shared_expert is not None:
+                    out = out + self.shared_expert(x)
+
+            if not need_stats and not compute_aux and not (self.training and self.expert_bias is not None):
+                return out, None
             counts_eff = x.new_zeros(E_eff, dtype=torch.float32)
             counts_eff.scatter_add_(0, topk_indices[0], torch.ones(k_eff, device=device, dtype=torch.float32))
             if self.training and self.expert_bias is not None and E_eff == self.num_experts:
@@ -271,64 +369,173 @@ class MoEFFN(nn.Module):
         flat_indices = topk_indices.reshape(-1)          # [N * k]
         flat_weights = topk_weights.reshape(-1)          # [N * k]
         # --- dispatch: sort assignments by expert once ---
-        counts_i64 = torch.bincount(flat_indices, minlength=E_eff)  # int64
+        # scatter_add_ avoids torch.bincount's two CUDA stream syncs per MoE layer.
+        if flat_indices.is_cuda:
+            ones_s = self._ones_scalar_cache.get(flat_indices.device)
+            if ones_s is None:
+                ones_s = torch.ones((), dtype=torch.int64, device=flat_indices.device)
+                self._ones_scalar_cache[flat_indices.device] = ones_s
+            counts_i64 = torch.zeros(E_eff, dtype=torch.int64, device=flat_indices.device)
+            idx_i64 = flat_indices if flat_indices.dtype == torch.int64 else flat_indices.to(torch.int64)
+            counts_i64.scatter_add_(0, idx_i64, ones_s.expand_as(idx_i64))
+        else:
+            counts_i64 = torch.bincount(flat_indices, minlength=E_eff)  # int64
         counts = counts_i64.to(torch.float32)
         if self.training and self.expert_bias is not None and E_eff == self.num_experts:
             self._last_counts = counts.detach() if self._last_counts is None else (self._last_counts + counts.detach())
-        order = torch.argsort(flat_indices, stable=True)
+        order = torch.argsort(flat_indices.to(torch.int32) if E_eff <= 32767 else flat_indices, stable=True)
         sorted_tokens = torch.div(order, k_eff, rounding_mode="floor")
         sorted_weights = flat_weights.index_select(0, order)
 
-        offsets = counts_i64.cumsum(dim=0) - counts_i64
-        offsets_list = offsets.tolist()  # one host sync, not one per expert
-        total_assignments = num_tokens * k_eff
-        bounds = offsets_list + [total_assignments]
-
-        keep = None
-        if self.capacity_factor is not None:
-            sorted_experts = flat_indices.index_select(0, order)
-            capacity = max(
-                self.min_capacity,
-                int(math.ceil(self.capacity_factor * num_tokens * k_eff / E_eff)),
-            )
-            positions = torch.arange(
-                total_assignments, device=device, dtype=torch.long
-            ) - offsets.index_select(0, sorted_experts)
-            keep = positions < capacity
-        dropped = (
-            x.new_zeros((), dtype=torch.float32)
-            if keep is None
-            else (total_assignments - keep.sum()).to(torch.float32)
+        # Fast zero-sync Triton Pointer-Table Grouped GEMM path (CUDA bf16/fp16, no capacity dropping)
+        work_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (x.is_cuda and torch.is_autocast_enabled("cuda"))
+            else x.dtype
         )
+        experts_are_int8 = hasattr(self.experts[0].gate_up_proj, "weight_int8")
+        if experts_are_int8:
+            use_grouped_triton = False
+            use_grouped_w8a16 = (
+                _HAS_TRITON
+                and x.is_cuda
+                and not self.training
+                and self.capacity_factor is None
+                and self._slice_expert_hidden is None
+                and work_dtype in (torch.bfloat16, torch.float16)
+            )
+        else:
+            use_grouped_w8a16 = False
+            e0_gu = self.experts[0].gate_up_proj.weight
+            e0_dn = self.experts[0].down_proj.weight
+            cached_wl = self._weight_lists_cache
+            if (
+                cached_wl is not None
+                and cached_wl[0] == E_eff
+                and cached_wl[1] == e0_gu.data_ptr()
+                and cached_wl[2] == e0_dn.data_ptr()
+                and cached_wl[3][0].device == e0_gu.device
+                and cached_wl[3][0].dtype == e0_gu.dtype
+            ):
+                gu_weights, dn_weights, weights_triton_ok = cached_wl[3], cached_wl[4], cached_wl[5]
+            else:
+                gu_weights = [self.experts[e].gate_up_proj.weight for e in range(E_eff)]
+                dn_weights = [self.experts[e].down_proj.weight for e in range(E_eff)]
+                weights_triton_ok = (
+                    weights_support_triton_grouped_moe(gu_weights)
+                    and weights_support_triton_grouped_moe(dn_weights)
+                )
+                self._weight_lists_cache = (
+                    E_eff, e0_gu.data_ptr(), e0_dn.data_ptr(), gu_weights, dn_weights, weights_triton_ok
+                )
+            use_grouped_triton = (
+                self.capacity_factor is None
+                and self._slice_expert_hidden is None
+                and x.is_cuda
+                and work_dtype in (torch.bfloat16, torch.float16)
+                and weights_triton_ok
+            )
 
-        # One gather of the routed tokens, one scatter-add at the end.
-        gathered = x.index_select(0, sorted_tokens)
-        contrib_pieces: list[torch.Tensor] = []
-        kept_token_pieces: list[torch.Tensor] = []
-        for expert_idx in range(E_eff):
-            start = bounds[expert_idx]
-            end = bounds[expert_idx + 1]
-            if end <= start:
-                continue
-            expert_in = gathered[start:end]
-            weights = sorted_weights[start:end]
-            token_ids = sorted_tokens[start:end]
-            if keep is not None:
-                keep_slice = keep[start:end]
-                expert_in = expert_in[keep_slice]
-                weights = weights[keep_slice]
-                token_ids = token_ids[keep_slice]
-            if token_ids.numel() == 0:
-                continue
-            expert_out = self.experts[expert_idx](expert_in)
-            contrib_pieces.append(expert_out * weights.to(expert_out.dtype).unsqueeze(-1))
-            kept_token_pieces.append(token_ids)
+        total_assignments = num_tokens * k_eff
+        if use_grouped_w8a16:
+            offs = torch.zeros(E_eff + 1, device=device, dtype=torch.int32)
+            offs[1:] = counts_i64.cumsum(dim=0).to(torch.int32)
+            gathered = x.index_select(0, sorted_tokens)
+            if gathered.dtype != work_dtype:
+                gathered = gathered.to(work_dtype)
+            gu_w = [self.experts[e].gate_up_proj.weight_int8 for e in range(E_eff)]
+            gu_s = [self.experts[e].gate_up_proj.weight_scale for e in range(E_eff)]
+            dn_w = [self.experts[e].down_proj.weight_int8 for e in range(E_eff)]
+            dn_s = [self.experts[e].down_proj.weight_scale for e in range(E_eff)]
+            gu_w_ptrs = self._get_weight_ptrs("gu_i8", gu_w)
+            gu_s_ptrs = self._get_weight_ptrs("gu_sc", gu_s)
+            dn_w_ptrs = self._get_weight_ptrs("dn_i8", dn_w)
+            dn_s_ptrs = self._get_weight_ptrs("dn_sc", dn_s)
+            s_dtype = self.experts[0].gate_up_proj.weight_scale.dtype
+            gate_up = triton_grouped_w8a16_linear(
+                gathered, offs, gu_w_ptrs, gu_s_ptrs,
+                E=E_eff, N_out=2 * self.expert_hidden_dim, K_in=self.hidden_size, scale_dtype=s_dtype,
+            )
+            act = triton_swiglu(gate_up)
+            expert_out = triton_grouped_w8a16_linear(
+                act, offs, dn_w_ptrs, dn_s_ptrs,
+                E=E_eff, N_out=self.hidden_size, K_in=self.expert_hidden_dim, scale_dtype=s_dtype,
+            )
+            contrib = expert_out * sorted_weights.to(expert_out.dtype).unsqueeze(-1)
+            out = x.new_zeros((num_tokens, self.hidden_size), dtype=contrib.dtype)
+            out = out.index_add(0, sorted_tokens, contrib)
+            if out.dtype != x.dtype:
+                out = out.to(x.dtype)
+            dropped = x.new_zeros((), dtype=torch.float32)
+        elif use_grouped_triton:
+            # Build [E_eff + 1] int32 boundary offsets entirely on GPU (ZERO host sync!)
+            offs = torch.zeros(E_eff + 1, device=device, dtype=torch.int32)
+            offs[1:] = counts_i64.cumsum(dim=0).to(torch.int32)
+            gathered = x.index_select(0, sorted_tokens)
+            if gathered.dtype != work_dtype:
+                gathered = gathered.to(work_dtype)
+            gu_ptrs = self._get_weight_ptrs("gu", gu_weights)
+            dn_ptrs = self._get_weight_ptrs("dn", dn_weights)
+            gate_up = triton_grouped_linear(gathered, offs, gu_ptrs, gu_weights)
+            act = triton_swiglu(gate_up)
+            expert_out = triton_grouped_linear(act, offs, dn_ptrs, dn_weights)
+            contrib = expert_out * sorted_weights.to(expert_out.dtype).unsqueeze(-1)
+            out = x.new_zeros((num_tokens, self.hidden_size), dtype=contrib.dtype)
+            out = out.index_add(0, sorted_tokens, contrib)
+            if out.dtype != x.dtype:
+                out = out.to(x.dtype)
+            dropped = x.new_zeros((), dtype=torch.float32)
+        else:
+            offsets = counts_i64.cumsum(dim=0) - counts_i64
+            offsets_list = offsets.tolist()  # one host sync, not one per expert
+            total_assignments = num_tokens * k_eff
+            bounds = offsets_list + [total_assignments]
 
-        out = x.new_zeros((num_tokens, self.hidden_size))
-        if contrib_pieces:
-            contrib = torch.cat(contrib_pieces, dim=0)
-            scatter = sorted_tokens if keep is None else torch.cat(kept_token_pieces, dim=0)
-            out = out.index_add(0, scatter, contrib)
+            keep = None
+            if self.capacity_factor is not None:
+                sorted_experts = flat_indices.index_select(0, order)
+                capacity = max(
+                    self.min_capacity,
+                    int(math.ceil(self.capacity_factor * num_tokens * k_eff / E_eff)),
+                )
+                positions = torch.arange(
+                    total_assignments, device=device, dtype=torch.long
+                ) - offsets.index_select(0, sorted_experts)
+                keep = positions < capacity
+            dropped = (
+                x.new_zeros((), dtype=torch.float32)
+                if keep is None
+                else (total_assignments - keep.sum()).to(torch.float32)
+            )
+
+            # One gather of the routed tokens, one scatter-add at the end.
+            gathered = x.index_select(0, sorted_tokens)
+            contrib_pieces: list[torch.Tensor] = []
+            kept_token_pieces: list[torch.Tensor] = []
+            for expert_idx in range(E_eff):
+                start = bounds[expert_idx]
+                end = bounds[expert_idx + 1]
+                if end <= start:
+                    continue
+                expert_in = gathered[start:end]
+                weights = sorted_weights[start:end]
+                token_ids = sorted_tokens[start:end]
+                if keep is not None:
+                    keep_slice = keep[start:end]
+                    expert_in = expert_in[keep_slice]
+                    weights = weights[keep_slice]
+                    token_ids = token_ids[keep_slice]
+                if token_ids.numel() == 0:
+                    continue
+                expert_out = self.experts[expert_idx](expert_in)
+                contrib_pieces.append(expert_out * weights.to(expert_out.dtype).unsqueeze(-1))
+                kept_token_pieces.append(token_ids)
+
+            out = x.new_zeros((num_tokens, self.hidden_size))
+            if contrib_pieces:
+                contrib = torch.cat(contrib_pieces, dim=0)
+                scatter = sorted_tokens if keep is None else torch.cat(kept_token_pieces, dim=0)
+                out = out.index_add(0, scatter, contrib)
 
         if self.shared_expert is not None:
             out = out + self.shared_expert(x)
