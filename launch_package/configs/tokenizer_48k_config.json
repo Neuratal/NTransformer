@@ -1,0 +1,41 @@
+{
+  "tokenizer_class": "NeuratalTokenizer",
+  "vocab_size": 48000,
+  "model_max_length": 4096,
+  "special_tokens": {
+    "<|bos|>": 47993,
+    "<|eos|>": 47994,
+    "<|pad|>": 47995,
+    "<|unk|>": 47996,
+    "<|system|>": 47997,
+    "<|user|>": 47998,
+    "<|assistant|>": 47999
+  },
+  "bos_token": "<|bos|>",
+  "eos_token": "<|eos|>",
+  "unk_token": "<|unk|>",
+  "pad_token": "<|pad|>",
+  "additional_special_tokens": [
+    "<|system|>",
+    "<|user|>",
+    "<|assistant|>"
+  ],
+  "metadata": {
+    "model_name": "ntokenizer-0.4-48k-test",
+    "model_version": "0.4.0",
+    "algorithm": "byte_level_bpe",
+    "pretokenizer_mode": "MathSymbolAware",
+    "normalization_mode": "None",
+    "base_byte_tokens": 256,
+    "merges_count": 47737,
+    "special_tokens_count": 7,
+    "min_frequency": 2,
+    "seed": 42,
+    "corpus_bytes": 924997007,
+    "corpus_records": 11419149,
+    "training_started_at": "2026-12-13T14:02:34Z",
+    "training_finished_at": "2026-12-13T14:06:08Z",
+    "training_cli": "ntokenizer train --manifest data/v0.4/manifest/manifest_48k.json --vocab-size 48000 --min-freq 2 --min-word-freq 1 --pretokenizer math --seed 42 --output output/v0.4/ntokenizer-0.4-48k-test.ntok",
+    "created_at": "2026-12-13T14:06:08Z"
+  }
+}

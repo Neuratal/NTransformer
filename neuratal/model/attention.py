@@ -36,7 +36,60 @@ import torch.nn.functional as F
 from torch import nn
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.kv_decode import can_use_triton_kv_decode, triton_decode_attention
+from neuratal.model.normalization import RMSNorm
 from neuratal.model.positional import RotaryEmbedding
+
+_FLEX_ATTN_COMPILED = None
+_FLEX_SOFTCAP_MODS: dict[float, object] = {}
+_FLEX_CAUSAL_MASKS: dict[tuple[int, str], object] = {}
+
+
+def _try_flex_softcap_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    cap: float,
+    enable_gqa: bool,
+) -> torch.Tensor | None:
+    """Use compiled PyTorch FlexAttention for O(T) Flash-speed causal logit softcap."""
+    global _FLEX_ATTN_COMPILED
+    if not (
+        q.is_cuda
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and q.size(2) == k.size(2)
+        and q.size(2) >= 64
+        and q.size(-1) in (32, 64, 128)
+    ):
+        return None
+    try:
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    except Exception:
+        return None
+    if _FLEX_ATTN_COMPILED is None:
+        _FLEX_ATTN_COMPILED = torch.compile(flex_attention)
+    mod = _FLEX_SOFTCAP_MODS.get(cap)
+    if mod is None:
+        _cap = float(cap)
+
+        def _score_mod(score, b, h, q_idx, kv_idx):
+            return _cap * torch.tanh(score / _cap)
+
+        _FLEX_SOFTCAP_MODS[cap] = _score_mod
+        mod = _score_mod
+    T = q.size(2)
+    mkey = (T, str(q.device))
+    bm = _FLEX_CAUSAL_MASKS.get(mkey)
+    if bm is None:
+        def _causal(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        bm = create_block_mask(_causal, B=None, H=None, Q_LEN=T, KV_LEN=T, device=q.device)
+        if len(_FLEX_CAUSAL_MASKS) > 16:
+            _FLEX_CAUSAL_MASKS.clear()
+        _FLEX_CAUSAL_MASKS[mkey] = bm
+    return _FLEX_ATTN_COMPILED(q, k, v, score_mod=mod, block_mask=bm, enable_gqa=enable_gqa)
 
 
 def reference_attention(
@@ -77,8 +130,15 @@ def build_lower_right_mask(q_len: int, kv_len: int, device: torch.device | str) 
 
 
 class GQAAttention(nn.Module):
-    def __init__(self, config: NeuratalConfig):
+    def __init__(
+        self,
+        config: NeuratalConfig,
+        *,
+        shared_rope: RotaryEmbedding | None = None,
+        layer_idx: int = 0,
+    ):
         super().__init__()
+        self.layer_idx = layer_idx
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
@@ -92,7 +152,25 @@ class GQAAttention(nn.Module):
         self.qkv_proj = nn.Linear(self.hidden_size, qkv_out, bias=False)
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=False)
 
-        self.rope = RotaryEmbedding(config)
+        self.q_norm = (
+            RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.qk_norm else None
+        )
+        self.k_norm = (
+            RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.qk_norm else None
+        )
+        self.attn_logit_softcap = config.attn_logit_softcap
+
+        first_gqa_idx = next(
+            (i for i in range(config.num_hidden_layers) if config.layer_attention_type(i) == "gqa"),
+            0,
+        )
+        self.use_value_residual = bool(config.use_value_residual and layer_idx > first_gqa_idx)
+        if self.use_value_residual:
+            self.v_res_logit = nn.Parameter(torch.full((self.num_kv_heads,), -2.0))
+        else:
+            self.register_parameter("v_res_logit", None)
+
+        self.rope = shared_rope if shared_rope is not None else RotaryEmbedding(config)
         self.attention_dropout = float(config.attention_dropout)
         self.attention_implementation = config.attention_implementation
         self._warned_gqa_fallback = False
@@ -104,7 +182,10 @@ class GQAAttention(nn.Module):
         *,
         past_key_values=None,
         layer_idx: int | None = None,
-    ) -> torch.Tensor:
+        rotary_cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        v0: torch.Tensor | None = None,
+        return_v0: bool = False,
+    ):
         if hidden_states.dim() != 3:
             raise ValueError(f"hidden_states must be 3-D [batch, seq, hidden], got {hidden_states.dim()}-D")
         if hidden_states.size(-1) != self.hidden_size:
@@ -119,18 +200,54 @@ class GQAAttention(nn.Module):
         k = k.reshape(batch_size, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
         v = v.reshape(batch_size, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
 
-        q, k = self.rope(q, k, positions)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+        v0_out = v if return_v0 else None
+        if self.use_value_residual and v0 is not None:
+            g = torch.sigmoid(self.v_res_logit).view(1, -1, 1, 1).to(v.dtype)
+            v = (1.0 - g) * v + g * v0
+
+        if rotary_cos_sin is not None:
+            cos, sin = rotary_cos_sin
+            q, k = self.rope.apply_rotary_pos_emb(q, k, cos, sin)
+        else:
+            q, k = self.rope(q, k, positions)
 
         if past_key_values is not None:
             if layer_idx is None:
                 raise ValueError("layer_idx is required when past_key_values is provided")
-            k, v = past_key_values.update(layer_idx, k, v)
-
-        kv_len = k.size(2)
-        attn_output = self._core_attention(q, k, v, kv_len)
+            if (
+                q_len == 1
+                and not self.training
+                and self.attention_implementation == "sdpa"
+                and hasattr(past_key_values, "write_only")
+                and can_use_triton_kv_decode(q)
+            ):
+                kv_len = past_key_values.write_only(layer_idx, k, v)
+                k_buf, v_buf, k_scales, v_scales = past_key_values.get_decode_buffers(layer_idx)
+                attn_output = triton_decode_attention(
+                    q, k_buf, v_buf,
+                    scaling=self.scaling,
+                    kv_len=kv_len,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                    softcap=self.attn_logit_softcap,
+                )
+            else:
+                k, v = past_key_values.update(layer_idx, k, v)
+                kv_len = k.size(2)
+                attn_output = self._core_attention(q, k, v, kv_len)
+        else:
+            kv_len = k.size(2)
+            attn_output = self._core_attention(q, k, v, kv_len)
 
         attn_output = attn_output.transpose(1, 2).reshape(batch_size, q_len, self.num_heads * self.head_dim)
-        return self.o_proj(attn_output)
+        out = self.o_proj(attn_output)
+        if return_v0:
+            return out, v0_out
+        return out
 
     # ------------------------------------------------------------------
     def _core_attention(self, q, k, v, kv_len: int) -> torch.Tensor:
@@ -145,6 +262,31 @@ class GQAAttention(nn.Module):
                 dropout_p=dropout_p,
                 training=self.training,
             )
+
+        if self.attn_logit_softcap is not None:
+            cap = float(self.attn_logit_softcap)
+            if dropout_p == 0.0 and q_len == kv_len:
+                flex_out = _try_flex_softcap_attention(
+                    q, k, v, cap=cap, enable_gqa=(self.num_heads != self.num_kv_heads)
+                )
+                if flex_out is not None:
+                    return flex_out
+            k_exp = k.repeat_interleave(self.num_query_groups, dim=1) if self.num_query_groups > 1 else k
+            v_exp = v.repeat_interleave(self.num_query_groups, dim=1) if self.num_query_groups > 1 else v
+            scores = torch.matmul(q.float(), k_exp.float().transpose(-2, -1)) * self.scaling
+            scores = cap * torch.tanh(scores / cap)
+            if q_len == kv_len and q_len > 1:
+                disallowed = torch.triu(
+                    torch.ones(q_len, kv_len, device=q.device, dtype=torch.bool), diagonal=1
+                )
+                scores = scores.masked_fill(disallowed, float("-inf"))
+            elif 1 < q_len < kv_len:
+                allowed = build_lower_right_mask(q_len, kv_len, q.device)
+                scores = scores.masked_fill(~allowed, float("-inf"))
+            probs = torch.softmax(scores, dim=-1)
+            if dropout_p > 0.0 and self.training:
+                probs = F.dropout(probs, p=dropout_p, training=True)
+            return torch.matmul(probs.to(v_exp.dtype), v_exp)
 
         # SDPA path — position-regime dispatch (never blind is_causal)
         kwargs: dict = {"dropout_p": dropout_p}

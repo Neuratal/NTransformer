@@ -1,0 +1,182 @@
+{
+  "timestamp_utc": "2026-12-13T13:41:08Z",
+  "hardware": {
+    "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+    "total_vram_gib": 7.625,
+    "torch": "2.15.0+cu132",
+    "cuda": "13.2"
+  },
+  "protocol": {
+    "batch_size": 8,
+    "seq_len": 512,
+    "grad_accum": 1,
+    "tokens_per_step": 4096,
+    "optimizer": "adamw_int8",
+    "precision": "bfloat16",
+    "gradient_checkpointing": false,
+    "timed_steps_per_run": 50,
+    "runs": 3,
+    "vram_limit_gib": 6.8
+  },
+  "configs": {
+    "moe_100m": {
+      "name": "moe_100m",
+      "label": "MoE ~100M (E=8, EH=320)",
+      "total_params": 99524736,
+      "active_params_per_token": 47915136,
+      "batch_size": 8,
+      "seq_len": 512,
+      "grad_accum": 1,
+      "tokens_per_step": 4096,
+      "optimizer": "adamw_int8",
+      "precision": "bfloat16",
+      "gradient_checkpointing": false,
+      "timed_steps": 50,
+      "runs": 3,
+      "total_timed_steps": 150,
+      "step_ms": {
+        "min": 23.45,
+        "med": 23.86,
+        "max": 24.63,
+        "p50": 23.86,
+        "p99": 24.62
+      },
+      "tok_s": {
+        "min": 166297.3,
+        "med": 171642.9,
+        "max": 174639.4
+      },
+      "peak_vram_allocated_gib": 1.904,
+      "gpu_total_vram_gib": 7.625,
+      "vram_limit_gib": 6.8,
+      "within_vram_limit": true,
+      "ram_total_gib": 0.014,
+      "ram_used_gib": 0.008,
+      "ram_limit_gib": 13.0,
+      "within_ram_limit": true,
+      "gpu": {
+        "gpu_util_pct": 99.8,
+        "power_w": {
+          "min": 89.4,
+          "med": 89.8,
+          "max": 90.2
+        },
+        "peak_mem_mib": 2205.0
+      },
+      "loss": {
+        "first": 12.3806,
+        "last": 12.206,
+        "finite": true,
+        "min": 12.1744,
+        "max": 12.4311
+      },
+      "safe": true
+    },
+    "moe_150m": {
+      "name": "moe_150m",
+      "label": "MoE ~150M (E=16, EH=384)",
+      "total_params": 158267904,
+      "active_params_per_token": 42662400,
+      "batch_size": 8,
+      "seq_len": 512,
+      "grad_accum": 1,
+      "tokens_per_step": 4096,
+      "optimizer": "adamw_int8",
+      "precision": "bfloat16",
+      "gradient_checkpointing": false,
+      "timed_steps": 50,
+      "runs": 3,
+      "total_timed_steps": 150,
+      "step_ms": {
+        "min": 21.22,
+        "med": 21.77,
+        "max": 22.53,
+        "p50": 21.77,
+        "p99": 22.47
+      },
+      "tok_s": {
+        "min": 181819.2,
+        "med": 188122.6,
+        "max": 193036.8
+      },
+      "peak_vram_allocated_gib": 2.069,
+      "gpu_total_vram_gib": 7.625,
+      "vram_limit_gib": 6.8,
+      "within_vram_limit": true,
+      "ram_total_gib": 0.014,
+      "ram_used_gib": 0.008,
+      "ram_limit_gib": 13.0,
+      "within_ram_limit": true,
+      "gpu": {
+        "gpu_util_pct": 100.0,
+        "power_w": {
+          "min": 89.2,
+          "med": 89.7,
+          "max": 90.2
+        },
+        "peak_mem_mib": 2475.0
+      },
+      "loss": {
+        "first": 12.5001,
+        "last": 12.3766,
+        "finite": true,
+        "min": 12.3695,
+        "max": 12.5499
+      },
+      "safe": true
+    },
+    "moe_200m": {
+      "name": "moe_200m",
+      "label": "MoE ~200M (E=16, EH=448)",
+      "total_params": 203637248,
+      "active_params_per_token": 49496576,
+      "batch_size": 8,
+      "seq_len": 512,
+      "grad_accum": 1,
+      "tokens_per_step": 4096,
+      "optimizer": "adamw_int8",
+      "precision": "bfloat16",
+      "gradient_checkpointing": false,
+      "timed_steps": 50,
+      "runs": 3,
+      "total_timed_steps": 150,
+      "step_ms": {
+        "min": 24.79,
+        "med": 25.39,
+        "max": 26.36,
+        "p50": 25.39,
+        "p99": 26.04
+      },
+      "tok_s": {
+        "min": 155401.5,
+        "med": 161354.8,
+        "max": 165256.8
+      },
+      "peak_vram_allocated_gib": 2.543,
+      "gpu_total_vram_gib": 7.625,
+      "vram_limit_gib": 6.8,
+      "within_vram_limit": true,
+      "ram_total_gib": 0.014,
+      "ram_used_gib": 0.008,
+      "ram_limit_gib": 13.0,
+      "within_ram_limit": true,
+      "gpu": {
+        "gpu_util_pct": 99,
+        "power_w": {
+          "min": 89.4,
+          "med": 89.9,
+          "max": 90.4
+        },
+        "peak_mem_mib": 2959.0
+      },
+      "loss": {
+        "first": 12.5266,
+        "last": 12.3894,
+        "finite": true,
+        "min": 12.3828,
+        "max": 12.572
+      },
+      "safe": true
+    }
+  }
+}

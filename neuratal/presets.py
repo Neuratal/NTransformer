@@ -193,3 +193,109 @@ def get_moe_preset(name: str) -> Preset:
     if name not in MOE_PRESETS:
         raise KeyError(f"unknown MoE preset {name!r}; available: {sorted(MOE_PRESETS)}")
     return MOE_PRESETS[name]
+
+
+# ---------------------------------------------------------------------
+# Frontier v2 presets (hybrid GDN:GQA, QK-Norm, Value Residual, mHC, Aux-Free MoE)
+# ---------------------------------------------------------------------
+def _make_frontier(name: str, cfg: NeuratalConfig, notes: str = "") -> Preset:
+    breakdown = parameter_breakdown_meta(cfg)
+    total = breakdown["total"]
+    active = breakdown["active_per_token"]
+    kind = "moe" if cfg.is_moe else "dense"
+    detail = (
+        f"measured total={total:,} ({total/1e9:.2f}B), "
+        f"active/token={active:,} ({active/1e9:.2f}B)"
+    )
+    if notes:
+        detail += f" — {notes}"
+    return Preset(
+        name=name,
+        config=cfg,
+        parameter_count=total,
+        notes=detail,
+        active_parameter_count=active,
+        kind=kind,
+        num_experts=cfg.num_experts,
+        top_k=cfg.num_experts_per_token if cfg.is_moe else 0,
+        expert_hidden_dim=int(cfg.expert_hidden_dim or 0) if cfg.is_moe else 0,
+    )
+
+
+FRONTIER_PRESETS: dict[str, Preset] = {
+    "frontier-75m": _make_frontier(
+        "frontier-75m",
+        NeuratalConfig(
+            vocab_size=262_144, hidden_size=640, num_hidden_layers=14,
+            num_attention_heads=10, num_key_value_heads=2, intermediate_size=1728,
+            embedding_size=64, max_position_embeddings=4096,
+            qk_norm=True, use_value_residual=True, attn_logit_softcap=50.0,
+            final_logit_softcap=30.0, num_residual_streams=2,
+            residual_init_scale=True,
+        ),
+        "75M-class frontier dense (QK-Norm, ValueRes, mHC-2, Softcap)",
+    ),
+    "frontier-75m-moe": _make_frontier(
+        "frontier-75m-moe",
+        NeuratalConfig(
+            vocab_size=262_144, hidden_size=512, num_hidden_layers=8,
+            num_attention_heads=8, num_key_value_heads=2, intermediate_size=1408,
+            embedding_size=64, max_position_embeddings=4096,
+            attention_type="hybrid", hybrid_gdn_ratio=3,
+            qk_norm=True, use_value_residual=True,
+            num_experts=8, num_experts_per_token=2, expert_hidden_dim=768,
+            router_type="sigmoid_topk", router_load_balancing="aux_free",
+            shared_expert=True, shared_expert_hidden_dim=768,
+            residual_init_scale=True,
+        ),
+        "Hybrid 3:1 GDN:GQA + Aux-Free Sigmoid-TopK MoE (elastic sliceable)",
+    ),
+    "frontier-1b": _make_frontier(
+        "frontier-1b",
+        NeuratalConfig(
+            vocab_size=262_144, hidden_size=2048, num_hidden_layers=24,
+            num_attention_heads=32, num_key_value_heads=4, intermediate_size=5632,
+            embedding_size=64, max_position_embeddings=8192,
+            attention_type="hybrid", hybrid_gdn_ratio=3,
+            qk_norm=True, use_value_residual=True,
+            num_residual_streams=4, residual_init_scale=True,
+        ),
+        "1B-class Hybrid 3:1 GDN:GQA + mHC-4 + QK-Norm + ValueRes",
+    ),
+    "frontier-50b": _make_frontier(
+        "frontier-50b",
+        NeuratalConfig(
+            vocab_size=262_144, hidden_size=8192, num_hidden_layers=72,
+            num_attention_heads=64, num_key_value_heads=8, intermediate_size=22528,
+            embedding_size=128, max_position_embeddings=8192,
+            qk_norm=True, use_value_residual=True,
+            num_residual_streams=4, residual_init_scale=True,
+        ),
+        "50B-class dense frontier (elastic sliceable to ~25B)",
+    ),
+    "frontier-50b-a5b": _make_frontier(
+        "frontier-50b-a5b",
+        NeuratalConfig(
+            vocab_size=262_144, hidden_size=2048, num_hidden_layers=30,
+            num_attention_heads=16, num_key_value_heads=4, intermediate_size=3840,
+            embedding_size=128, max_position_embeddings=8192,
+            attention_type="hybrid", hybrid_gdn_ratio=3,
+            qk_norm=True, use_value_residual=True,
+            num_experts=70, num_experts_per_token=6, expert_hidden_dim=3840,
+            router_type="sigmoid_topk", router_load_balancing="aux_free",
+            shared_expert=True, shared_expert_hidden_dim=1024,
+            residual_init_scale=True,
+        ),
+        "50B-A5B Hybrid GDN:GQA Aux-Free MoE (elastic sliceable to ~25B-A2.5B)",
+    ),
+}
+
+
+def list_frontier_presets() -> list[str]:
+    return list(FRONTIER_PRESETS)
+
+
+def get_frontier_preset(name: str) -> Preset:
+    if name not in FRONTIER_PRESETS:
+        raise KeyError(f"unknown frontier preset {name!r}; available: {sorted(FRONTIER_PRESETS)}")
+    return FRONTIER_PRESETS[name]

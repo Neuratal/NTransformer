@@ -296,6 +296,8 @@ def load_pretrained_sharded(
 
     config = NeuratalConfig.from_dict(payload["config"])
     model = NeuratalModel(config)
+    if map_location is not None:
+        model = model.to(map_location)
     model_state = model.state_dict()
     missing = sorted(k for k in model_state if k not in state_dict)
     unexpected = sorted(k for k in state_dict if k not in model_state)

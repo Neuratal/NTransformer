@@ -112,14 +112,17 @@ def load_pretrained(
 
     config = NeuratalConfig.from_dict(payload["config"])
     model = NeuratalModel(config)
-
-    state_dict = _migrate_legacy_state_dict(
-        state_dict,
-        expect_fused_att=any(k.endswith(".attn.qkv_proj.weight") for k in model.state_dict()),
-        expect_fused_mlp=any(k.endswith(".mlp.gate_up_proj.weight") for k in model.state_dict()),
-    )
+    if map_location is not None:
+        model = model.to(map_location)
 
     model_state = model.state_dict()
+    state_dict = _migrate_legacy_state_dict(
+        state_dict,
+        expect_fused_att=any(k.endswith(".attn.qkv_proj.weight") for k in model_state),
+        expect_fused_mlp=any(k.endswith(".mlp.gate_up_proj.weight") for k in model_state),
+        expected_keys=set(model_state),
+    )
+
     missing = sorted(k for k in model_state if k not in state_dict)
     unexpected = sorted(k for k in state_dict if k not in model_state)
     if missing or unexpected:
@@ -168,12 +171,12 @@ def _migrate_legacy_state_dict(
     *,
     expect_fused_att: bool,
     expect_fused_mlp: bool,
+    expected_keys: Optional[set[str]] = None,
 ) -> dict[str, torch.Tensor]:
     """Coalesce pre-v0.3 split projection weights into fused tensors.
 
-    Only applied when the target model actually uses fused projections (GQA
-    layout). Experimental layouts (e.g. gated_delta with q/k/v_proj) pass
-    through untouched — their split keys are the current layout, not legacy.
+    Only applied when the target layer actually expects fused projections
+    (so hybrid GDN+GQA models keep GDN's split q/k/v_proj untouched).
     """
     import re
 
@@ -190,9 +193,12 @@ def _migrate_legacy_state_dict(
         for prefix, parts in groups.items():
             if set(parts) != set(names):
                 continue
+            target_key = f"{prefix}.{parent}.{fused}.weight"
+            if expected_keys is not None and target_key not in expected_keys:
+                continue
             ordered = [parts[n] for n in names]
             stacked = torch.cat([migrated.pop(k) for k in ordered], dim=0)
-            migrated[f"{prefix}.{parent}.{fused}.weight"] = stacked
+            migrated[target_key] = stacked
             changed = True
 
     if expect_fused_mlp:
@@ -205,9 +211,12 @@ def _migrate_legacy_state_dict(
         for prefix, parts in groups.items():
             if set(parts) != set(names):
                 continue
+            target_key = f"{prefix}.{parent}.{fused}.weight"
+            if expected_keys is not None and target_key not in expected_keys:
+                continue
             ordered = [parts[n] for n in names]
             stacked = torch.cat([migrated.pop(k) for k in ordered], dim=0)
-            migrated[f"{prefix}.{parent}.{fused}.weight"] = stacked
+            migrated[target_key] = stacked
             changed = True
 
     if changed:

@@ -1,0 +1,86 @@
+# Neuratal MoE 200M training configuration
+# Launch package: launch_package/configs/moe200m_config.yaml
+# Pairs with: moe200m_config.py (NeuratalConfig), tokenizer_48k_config.json
+
+experiment:
+  name: "moe200m_phase4"
+  model_class: "moe200m"
+  description: "MoE 200M (E=16, top-2, ~190M total / ~36M active with 48k vocab) for C2 English support bot"
+
+# --- Model (see moe200m_config.py for the authoritative NeuratalConfig) ---
+model:
+  vocab_size: 48000
+  hidden_size: 512
+  num_hidden_layers: 16
+  num_attention_heads: 8
+  num_key_value_heads: 2
+  intermediate_size: 448
+  embedding_size: 64
+  max_position_embeddings: 1024
+  num_experts: 16
+  num_experts_per_token: 2
+  expert_hidden_dim: 448
+  router_type: "topk"
+  router_load_balancing: "aux_free"
+  shared_expert: false
+  gradient_checkpointing: false
+  dtype: "bfloat16"
+  attention_implementation: "sdpa"
+  attention_type: "gqa"
+  tie_word_embeddings: true
+
+# --- Tokenizer (48K custom NTokenizer) ---
+tokenizer:
+  ntok_path: "output/v0.4/ntokenizer-0.4-48k.ntok"
+  config_path: "launch_package/configs/tokenizer_48k_config.json"
+  vocab_size: 48000
+  special_tokens:
+    bos: "<|bos|>"
+    eos: "<|eos|>"
+    pad: "<|pad|>"
+    unk: "<|unk|>"
+    system: "<|system|>"
+    user: "<|user|>"
+    assistant: "<|assistant|>"
+  # NOTE: '<|mask|>' is NOT registered in the trained model. The ntokenizer
+  # train CLI has no --special-tokens flag. Adding '<|mask|>' requires a
+  # protected-component change to the Rust training CLI (CEO authorization).
+
+# --- Hardware / safety caps ---
+hardware:
+  vram_limit_gib: 6.8
+  ram_limit_gib: 13.0
+  gpu: "NVIDIA GeForce RTX 4060 Laptop GPU"
+
+# --- Training protocol (Phase-2 verified settings) ---
+training:
+  batch_size: 8
+  seq_len: 512
+  grad_accum: 1
+  tokens_per_step: 4096
+  optimizer: "adamw_int8"
+  precision: "bfloat16"
+  gradient_checkpointing: false
+  learning_rate: 3e-4
+  weight_decay: 0.1
+  warmup_steps: null        # set by script (steps // 10)
+  min_lr_ratio: 0.1
+  grad_clip_norm: 1.0
+  scheduler: "cosine"
+
+# --- Throughput / budget (Phase-2 measured, med tok/s = 161,355) ---
+budget:
+  measured_tok_s: 161355
+  tokens_total: 9160000000      # 9.16B (45 tok/param @ ~204M params)
+  total_params: 189932032       # 189.9M with 48k vocab
+  tokens_per_param: 45
+  target_wall_hours: 16.8
+  hard_cap_hours: 16.5
+
+# --- Logging / checkpointing ---
+logging:
+  ntfy_channel: "https://ntfy.sh/neuratal-uwfijb46hchy"
+  eval_every_steps: 100
+  log_every_steps: 10
+  checkpoint_every_steps: 500
+  save_final_checkpoint: true

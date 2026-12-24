@@ -1,0 +1,4 @@
+Command: ./.venv/bin/python -m pytest tests/ -p no:warnings --tb=short -q --junit-xml=benchmarks/verification/results/junit.xml
+Snapshot: versions/v2.0.0-candidate/ (frozen SOURCE/)
+Result: 551 tests, 0 failures, 0 errors, 3 skipped (64.021 s)
+Per-test junit: benchmark_results/junit.xml

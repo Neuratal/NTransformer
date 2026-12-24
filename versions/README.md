@@ -25,3 +25,4 @@ benchmark_results/. Decisions live in `registry/best_version.json` and the
 per-version CHANGELOG.
 
 | v1.4.0 | `ee7ea0e` | First public release; Apache-2.0, docs complete, 16K/32K long context | public release |
+| v2.0.0 | `perf/training-optimization` → `master` | Public v2.0.0 release: Triton Cut-CE, single-pass `Int8AdamW` (13× opt), fused `MuonAdamW`, zero-sync Grouped-GEMM MoE, Gated DeltaNet + mHC/Sinkhorn, `flex_attention` softcap (6.17×), fp32 fused grad-norm; 551 tests passed; verified on RTX 4060 Laptop (20h 03m real pretrain) | **public release (latest)** |

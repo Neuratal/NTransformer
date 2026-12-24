@@ -46,6 +46,7 @@ class OutputProjection(nn.Module):
         self.factorized = self.embedding_size < self.hidden_size
         self.fp32_logits = bool(config.fp32_logits)
         self.logits_chunk_size = config.logits_chunk_size
+        self.final_logit_softcap = config.final_logit_softcap
 
         self.out_proj = (
             nn.Linear(self.hidden_size, self.embedding_size, bias=False)
@@ -71,10 +72,14 @@ class OutputProjection(nn.Module):
 
         chunk = self.logits_chunk_size
         if chunk is None or h.size(1) <= chunk:
-            return torch.matmul(h, weight.t())
-
-        pieces = [torch.matmul(part, weight.t()) for part in h.split(chunk, dim=1)]
-        return torch.cat(pieces, dim=1)
+            logits = torch.matmul(h, weight.t())
+        else:
+            pieces = [torch.matmul(part, weight.t()) for part in h.split(chunk, dim=1)]
+            logits = torch.cat(pieces, dim=1)
+        if self.final_logit_softcap is not None:
+            cap = float(self.final_logit_softcap)
+            logits = cap * torch.tanh(logits / cap)
+        return logits
 
     def extra_repr(self) -> str:
         return (

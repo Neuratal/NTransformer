@@ -267,3 +267,60 @@ class TestModelIntegration:
             a = model.forward_hidden(ids)
             b = model(ids, output_hidden_only=True)
         assert torch.allclose(a, b, atol=0, rtol=0)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for grouped Triton MoE")
+    def test_moe_inference_mode_then_train_backward(self):
+        cfg = tiny_config(
+            hidden_size=128,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            intermediate_size=128,
+            num_experts=8,
+            num_experts_per_token=2,
+            dtype="bfloat16",
+        )
+        model = NeuratalModel(cfg).to(device="cuda", dtype=torch.bfloat16)
+        ids = torch.randint(0, cfg.vocab_size, (2, 16), device="cuda")
+
+        model.eval()
+        with torch.inference_mode():
+            _ = model(ids, use_cache=False, last_position_only=True)
+
+        model.train()
+        hidden, _ = model.forward_hidden(ids, return_aux=True)
+        hidden.square().mean().backward()
+        assert model.layers[0].mlp.experts[0].gate_up_proj.weight.grad is not None
+
+    def test_selective_activation_checkpointing_parity(self):
+        cfg_ref = tiny_config(num_hidden_layers=4, gradient_checkpointing=False)
+        cfg_sel = tiny_config(
+            num_hidden_layers=4,
+            gradient_checkpointing=True,
+            num_checkpointed_layers=2,
+        )
+        cfg_ratio = tiny_config(
+            num_hidden_layers=4,
+            gradient_checkpointing=True,
+            checkpoint_ratio=0.5,
+        )
+        assert cfg_ratio.num_checkpointed_layers is None and cfg_ratio.checkpoint_ratio == 0.5
+        m_ref = NeuratalModel(cfg_ref)
+        m_sel = NeuratalModel(cfg_sel)
+        m_sel.load_state_dict(m_ref.state_dict())
+
+        ids = torch.randint(0, cfg_ref.vocab_size, (2, 8))
+        h_ref, _ = m_ref.forward_hidden(ids, return_aux=True)
+        h_sel, _ = m_sel.forward_hidden(ids, return_aux=True)
+        assert torch.allclose(h_ref, h_sel, atol=1e-6, rtol=1e-5)
+
+        h_ref.square().mean().backward()
+        h_sel.square().mean().backward()
+        for (_, p1), (_, p2) in zip(m_ref.named_parameters(), m_sel.named_parameters()):
+            if p1.grad is not None:
+                assert p2.grad is not None
+                assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-4)
+
+        with pytest.raises(ValueError, match="num_checkpointed_layers"):
+            tiny_config(num_hidden_layers=4, num_checkpointed_layers=5)
+        with pytest.raises(ValueError, match="checkpoint_ratio"):
+            tiny_config(num_hidden_layers=4, checkpoint_ratio=1.5)
