@@ -111,6 +111,7 @@ if _HAS_TRITON:
         HEAD_DIM: tl.constexpr,
         ROTARY_DIM: tl.constexpr,
         HALF_ROT: tl.constexpr,
+        BWD_SIGN: tl.constexpr,
         BT: tl.constexpr,
         BLOCK_HALF: tl.constexpr,
         BLOCK_PASS: tl.constexpr,
@@ -144,8 +145,12 @@ if _HAS_TRITON:
         x2 = tl.load(in_base + HALF_ROT + offs_d[None, :], mask=mask, other=0.0)
         cf = c.to(x1.dtype)
         sf = s.to(x1.dtype)
-        y1 = x1 * cf - x2 * sf
-        y2 = x2 * cf + x1 * sf
+        if BWD_SIGN == 1:
+            y1 = x1 * cf - x2 * sf
+            y2 = x2 * cf + x1 * sf
+        else:
+            y1 = x1 * cf + x2 * sf
+            y2 = x2 * cf - x1 * sf
         tl.store(out_base + offs_d[None, :], y1, mask=mask)
         tl.store(out_base + HALF_ROT + offs_d[None, :], y2, mask=mask)
 
@@ -207,8 +212,7 @@ class _TritonRoPEFn(torch.autograd.Function):
     def forward(ctx, q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, rotary_dim: int):
         cos_2d = cos.reshape(-1, cos.size(-1)).contiguous()
         sin_2d = sin.reshape(-1, sin.size(-1)).contiguous()
-        q_out = _launch_rope(q, cos_2d, sin_2d, rotary_dim, bwd_sign=1)
-        k_out = _launch_rope(k, cos_2d, sin_2d, rotary_dim, bwd_sign=1)
+        q_out, k_out = _rope_qk(q, k, cos_2d, sin_2d, rotary_dim, bwd_sign=1)
         ctx.save_for_backward(cos_2d, sin_2d)
         ctx.rotary_dim = rotary_dim
         return q_out, k_out
@@ -217,8 +221,11 @@ class _TritonRoPEFn(torch.autograd.Function):
     def backward(ctx, grad_q: torch.Tensor, grad_k: torch.Tensor):
         cos_2d, sin_2d = ctx.saved_tensors
         r = ctx.rotary_dim
-        dq = _launch_rope(grad_q, cos_2d, sin_2d, r, bwd_sign=-1) if ctx.needs_input_grad[0] else None
-        dk = _launch_rope(grad_k, cos_2d, sin_2d, r, bwd_sign=-1) if ctx.needs_input_grad[1] else None
+        if ctx.needs_input_grad[0] and ctx.needs_input_grad[1]:
+            dq, dk = _rope_qk(grad_q, grad_k, cos_2d, sin_2d, r, bwd_sign=-1)
+        else:
+            dq = _launch_rope(grad_q, cos_2d, sin_2d, r, bwd_sign=-1) if ctx.needs_input_grad[0] else None
+            dk = _launch_rope(grad_k, cos_2d, sin_2d, r, bwd_sign=-1) if ctx.needs_input_grad[1] else None
         return dq, dk, None, None, None
 
 
@@ -231,12 +238,13 @@ def _pytorch_rope_single(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, 
     return torch.cat((out, x_pass), dim=-1) if x_pass.numel() else out
 
 
-def _rope_fwd_qk(
+def _rope_qk(
     q: torch.Tensor,
     k: torch.Tensor,
     cos_2d: torch.Tensor,
     sin_2d: torch.Tensor,
     rotary_dim: int,
+    bwd_sign: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, HQ, T, head_dim = q.shape
     HK = k.size(1)
@@ -260,6 +268,7 @@ def _rope_fwd_qk(
         HEAD_DIM=head_dim,
         ROTARY_DIM=rotary_dim,
         HALF_ROT=half,
+        BWD_SIGN=bwd_sign,
         BT=BT,
         BLOCK_HALF=BLOCK_HALF,
         BLOCK_PASS=BLOCK_PASS,
@@ -294,7 +303,7 @@ def triton_apply_rope(
                 cos_2d = cos_2d.contiguous()
             if sin_2d.stride(-1) != 1:
                 sin_2d = sin_2d.contiguous()
-            return _rope_fwd_qk(q, k, cos_2d, sin_2d, rotary_dim)
+            return _rope_qk(q, k, cos_2d, sin_2d, rotary_dim, bwd_sign=1)
         return _TritonRoPEFn.apply(q, k, cos, sin, rotary_dim)
     return (
         _pytorch_rope_single(q, cos, sin, rotary_dim),

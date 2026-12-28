@@ -35,6 +35,7 @@ import torch
 from torch import nn
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.decode_gemv import _HAS_TRITON, triton_bf16_gemv
 
 
 class OutputProjection(nn.Module):
@@ -71,6 +72,19 @@ class OutputProjection(nn.Module):
             h = self.out_proj(hidden_states) if self.out_proj is not None else hidden_states
 
         chunk = self.logits_chunk_size
+        if (
+            _HAS_TRITON
+            and not self.training
+            and not torch.is_grad_enabled()
+            and h.is_cuda
+            and h.size(0) == 1
+            and h.size(1) == 1
+            and h.dtype in (torch.bfloat16, torch.float16)
+            and weight.dtype == h.dtype
+            and self.vocab_size >= 8192
+        ):
+            return triton_bf16_gemv(h, weight, softcap=self.final_logit_softcap)
+
         if chunk is None or h.size(1) <= chunk:
             logits = torch.matmul(h, weight.t())
         else:
@@ -80,6 +94,36 @@ class OutputProjection(nn.Module):
             cap = float(self.final_logit_softcap)
             logits = cap * torch.tanh(logits / cap)
         return logits
+
+    def project_1tok_into(
+        self, hidden_states: torch.Tensor, embedding_weight: torch.Tensor, out: torch.Tensor
+    ) -> None:
+        """Write single-token ``[1, 1, H]`` logits directly into preallocated ``out [1, vocab]`` (zero copy)."""
+        if self.fp32_logits:
+            weight = embedding_weight.float()
+            h = hidden_states.float()
+            if self.out_proj is not None:
+                h = torch.nn.functional.linear(h, self.out_proj.weight.float())
+        else:
+            weight = embedding_weight
+            h = self.out_proj(hidden_states) if self.out_proj is not None else hidden_states
+
+        if (
+            _HAS_TRITON
+            and not self.training
+            and not torch.is_grad_enabled()
+            and h.is_cuda
+            and h.dtype in (torch.bfloat16, torch.float16)
+            and weight.dtype == h.dtype
+            and self.vocab_size >= 8192
+        ):
+            triton_bf16_gemv(h, weight, softcap=self.final_logit_softcap, out=out)
+            return
+        logits = torch.matmul(h, weight.t())
+        if self.final_logit_softcap is not None:
+            cap = float(self.final_logit_softcap)
+            logits = cap * torch.tanh(logits / cap)
+        out.copy_(logits[:, -1, :])
 
     def extra_repr(self) -> str:
         return (

@@ -85,11 +85,48 @@ Corpus: `1,200,000` real tokens (`enwiki`, `tr_wiki2`, `en_books`) encoded with 
 # 1. Re-run the full benchmark + real NTokenizer v0.3 training suite:
 .venv/bin/python benchmarks/benchmark_perf_suite.py --out benchmarks/latest_results.json
 
-# 2. Run real training via train_pretrain.py (Dense / MoE / Frontier, AdamW / Muon / Int8AdamW):
-.venv/bin/python train_pretrain.py --device cuda --precision bfloat16 --steps 100 \
-    --hidden-size 640 --layers 14 --heads 10 --kv-heads 2 --intermediate-size 1728 --embedding-size 64 \
-    --batch-size 4 --sequence-length 512 --optimizer adamw_int8
+# 2. Re-run the 8GB preset training verification suite:
+.venv/bin/python benchmarks/verify_performance.py baseline --steps 10 --warmup 4 --repeats 1
 
-# 3. Run full unit + CUDA integration test suite:
+# 3. Re-run the 7-suite inference & decoding benchmark:
+.venv/bin/python benchmarks/benchmark_inference_suite.py --out benchmarks/inference_latest.json
+
+# 4. Run full unit + CUDA integration + kernel parity test suite:
 .venv/bin/python -m pytest --basetemp=benchmarks/.cache/pytest_tmp -q
 ```
+
+---
+
+## F. v2.1 Optimization Addendum (Commit `80c3ee2` -> Working Tree)
+
+Measured on the exact same RTX 4060 Laptop GPU (`sm_89`, PyTorch `2.15.0+cu132`, CUDA `13.2`, Triton `3.9.0`) against fresh ground-truth baselines captured on commit `80c3ee2`.
+
+### 1. Training Step & Real End-to-End Training (`benchmark_perf_suite.py`)
+
+| Workload | Before (`80c3ee2`) | After (v2.1) | Speedup | Peak VRAM Before -> After |
+| :--- | :---: | :---: | ---: | :---: |
+| `dense_75m_b4_t1024_adamw` | `86.26 ms` (`47,485 tok/s`) | `85.91 ms` (`47,677 tok/s`) | **1.00×** | `2.236 -> 2.240 GiB` |
+| `dense_75m_b2_t512_muon` | `81.47 ms` (`12,570 tok/s`) | `54.75 ms` (`18,703 tok/s`) | **1.49×** | `1.140 -> 1.137 GiB` |
+| `dense_75m_b2_t512_int8adamw` | `42.28 ms` (`24,220 tok/s`) | `33.97 ms` (`30,145 tok/s`) | **1.24×** | `0.934 -> 0.934 GiB` |
+| `frontier_75m_gdn_mhc_muon` | `155.26 ms` (`6,595 tok/s`) | `89.87 ms` (`11,394 tok/s`) | **1.73×** | `2.084 -> 1.578 GiB` (**-518 MiB**) |
+| `moe_280m_a28m_b4_t512_adamw` (`ga=2`) | `205.79 ms` (`19,904 tok/s`) | `131.08 ms` (`31,248 tok/s`) | **1.57×** | `4.692 -> 4.646 GiB` (-47 MiB) |
+| `moe_1b_a100m_b2_t512_int8` (`ga=4`, ckpt) | `710.38 ms` (`5,766 tok/s`) | `471.02 ms` (`8,696 tok/s`) | **1.51×** | `6.039 -> 6.036 GiB` |
+| **`real_dense_75m_adamw`** (60 steps) | `8.33s` (`29,494 tok/s`, val `8.9563`) | `7.07s` (`34,755 tok/s`, val `8.9558`) | **1.18×** | `1.943 -> 1.945 GiB` |
+| **`real_moe_280m_a28m_adamw`** (40 steps) | `6.93s` (`23,645 tok/s`, val `9.5745`) | `6.26s` (`26,168 tok/s`, val `9.5674`) | **1.11×** | `4.693 -> 4.608 GiB` (-87 MiB) |
+| **`real_frontier_75m_muon`** (40 steps) | `22.23s` (`7,370 tok/s`, val `9.5711`) | `14.31s` (`11,450 tok/s`, val `9.5683`) | **1.55×** | `2.419 -> 1.914 GiB` (**-517 MiB**) |
+
+### 2. Inference & Decoding Suite (`benchmark_inference_suite.py`)
+
+| Suite & Benchmark | Before (`80c3ee2`) | After (v2.1) | Speedup |
+| :--- | :---: | :---: | ---: |
+| `dense_75m_bf16` eager decode `p128_g64` | `252.9 tok/s` | `305.4 tok/s` | **1.21×** |
+| `dense_75m_bf16` graph decode `p128_g64` | `819.4 tok/s` | `868.0 tok/s` | **1.06×** |
+| `dense_75m_bf16` spec decode `p128_g64` | `48.4 tok/s` | `58.8 tok/s` | **1.22×** |
+| `dense_75m_bf16_int8kv` eager / graph `p128` | `220.8` / `762.8 tok/s` | `286.7` / `843.6 tok/s` | **1.30× / 1.11×** |
+| `dense_75m_w8a16_bf16kv` eager / graph `p128` | `202.3` / `933.4 tok/s` | `263.8` / **`1,140.6 tok/s`** | **1.30× / 1.22×** |
+| `dense_75m_w8a16_int8kv` eager `p128` / `p1024` | `203.3` / `200.3 tok/s` | `271.6` / `244.5 tok/s` | **1.34× / 1.22×** |
+| `moe_280m_a28m_bf16` prefill `T=512` | `11.02 ms` | `8.84 ms` | **1.25×** |
+| `moe_280m_a28m_bf16` eager / graph `p128` | `139.4` / `732.4 tok/s` | `216.1` / **`1,132.7 tok/s`** | **1.55× / 1.55×** |
+| `moe_280m_a28m_w8a16` prefill `T=512` / eager `p128` | `13.02 ms` / `117.5 tok/s` | `10.65 ms` / `186.0 tok/s` | **1.22× / 1.58×** |
+| `frontier_75m_bf16` prefill `T=512` / `T=2048` | `21.01 ms` / `41.73 ms` | `9.98 ms` / **`17.01 ms`** | **2.10× / 2.45×** |
+| `frontier_75m_bf16` eager `p128` / `p512` | `93.5` / `93.6 tok/s` | `153.0` / `150.2 tok/s` | **1.64× / 1.60×** |

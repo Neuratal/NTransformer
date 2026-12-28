@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.canon import CanonLayer
 from neuratal.kernels.rmsnorm import triton_fused_add_rmsnorm
 from neuratal.model.attention import GQAAttention
 from neuratal.model.gated_delta_net import GatedDeltaNetAttention
@@ -40,6 +41,13 @@ class NeuratalBlock(nn.Module):
         self.mlp_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.is_moe = bool(config.is_moe and layer_idx in config.moe_layer_indices)
         self.mlp = MoEFFN(config) if self.is_moe else SwiGLU(config)
+        # Allen-Zhu Canon-A (pre-attention) and Canon-C (pre-MLP).
+        if config.use_canon_layers:
+            self.canon_a = CanonLayer(config.hidden_size, kernel_size=config.canon_kernel_size)
+            self.canon_c = CanonLayer(config.hidden_size, kernel_size=config.canon_kernel_size)
+        else:
+            self.canon_a = None
+            self.canon_c = None
         self.hidden_dropout = float(config.hidden_dropout)
         self.num_residual_streams = int(config.num_residual_streams)
         if self.num_residual_streams > 1:
@@ -75,8 +83,7 @@ class NeuratalBlock(nn.Module):
     ):
         """Run the block."""
         if self.mhc_attn is not None:
-            attn_in, h_post_a, h_res_a = self.mhc_attn.pre(hidden_states)
-            attn_normed = self.attention_norm(attn_in)
+            attn_normed, h_post_a, h_res_a = self.mhc_attn.pre_norm(hidden_states, self.attention_norm)
         elif residual_delta is not None:
             attn_normed, hidden_states = triton_fused_add_rmsnorm(
                 residual_delta, hidden_states, self.attention_norm.weight, self.attention_norm.eps
@@ -84,6 +91,9 @@ class NeuratalBlock(nn.Module):
         else:
             attn_normed = self.attention_norm(hidden_states)
 
+        if self.canon_a is not None:
+            ck_a = (self.layer_idx, "canon_a") if past_key_values is not None else None
+            attn_normed = self.canon_a(attn_normed, past_key_values=past_key_values, cache_key=ck_a)
         attn_kwargs = {"past_key_values": past_key_values, "layer_idx": self.layer_idx}
         v0_out = None
         if isinstance(self.attn, GQAAttention):
@@ -99,8 +109,7 @@ class NeuratalBlock(nn.Module):
             attn_out = F.dropout(attn_out, p=self.hidden_dropout, training=True)
         if self.mhc_attn is not None:
             hidden_states = self.mhc_attn.post(hidden_states, attn_out, h_post_a, h_res_a)
-            mlp_in, h_post_m, h_res_m = self.mhc_mlp.pre(hidden_states)
-            mlp_normed = self.mlp_norm(mlp_in)
+            mlp_normed, h_post_m, h_res_m = self.mhc_mlp.pre_norm(hidden_states, self.mlp_norm)
         elif (
             hidden_states.is_cuda
             and hidden_states.dtype in (torch.float32, torch.bfloat16, torch.float16)
@@ -113,6 +122,9 @@ class NeuratalBlock(nn.Module):
             hidden_states = hidden_states + attn_out
             mlp_normed = self.mlp_norm(hidden_states)
 
+        if self.canon_c is not None:
+            ck_c = (self.layer_idx, "canon_c") if past_key_values is not None else None
+            mlp_normed = self.canon_c(mlp_normed, past_key_values=past_key_values, cache_key=ck_c)
         stats: MoEStats | None = None
         if self.is_moe:
             if (
@@ -132,7 +144,7 @@ class NeuratalBlock(nn.Module):
                     need_stats=return_aux,
                 )
         else:
-            mlp_out = self.mlp(mlp_normed)
+            mlp_out = self.mlp(mlp_normed, past_key_values=past_key_values, layer_idx=self.layer_idx)
         if self.hidden_dropout > 0.0 and self.training:
             mlp_out = F.dropout(mlp_out, p=self.hidden_dropout, training=True)
         out_delta: torch.Tensor | None = None

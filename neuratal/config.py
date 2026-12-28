@@ -27,6 +27,7 @@ _ALLOWED_ROUTER_TYPES = ("topk", "sigmoid_topk")
 _ALLOWED_LOAD_BALANCING = ("aux_loss", "aux_free")
 _ALLOWED_ROPE_SCALING = ("linear", "ntk", "yarn")
 _ALLOWED_KV_CACHE_QUANT = ("none", "int8")
+_ALLOWED_GATED_ATTENTION = ("headwise", "elementwise")
 
 
 def _round_to_multiple(value: float, multiple: int) -> int:
@@ -70,6 +71,9 @@ class NeuratalConfig:
     attn_logit_softcap: Optional[float] = None
     final_logit_softcap: Optional[float] = None
     use_value_residual: bool = False
+    gated_attention: Optional[str] = None   # None | "headwise" | "elementwise" (Qwen G1 SDPA output gate)
+    use_canon_layers: bool = False          # Allen-Zhu Canon-A/B/C/D residual causal depthwise conv
+    canon_kernel_size: int = 4
     num_residual_streams: int = 1           # >1 enables Manifold-Constrained Hyper-Connections (mHC)
     mhc_sinkhorn_iters: int = 10
     rope_scaling_type: Optional[str] = None
@@ -148,7 +152,7 @@ class NeuratalConfig:
             "vocab_size", "hidden_size", "num_hidden_layers", "num_attention_heads",
             "max_position_embeddings", "num_experts", "num_experts_per_token",
             "min_capacity", "num_residual_streams", "mhc_sinkhorn_iters",
-            "hybrid_gdn_ratio", "num_mtp_heads",
+            "hybrid_gdn_ratio", "num_mtp_heads", "canon_kernel_size",
         ):
             self._require_int(name, getattr(self, name))
         for name in ("embedding_size", "intermediate_size", "num_key_value_heads",
@@ -297,9 +301,16 @@ class NeuratalConfig:
             )
 
         # --- frontier architecture & stability fields ---
-        for name in ("qk_norm", "use_value_residual", "residual_init_scale"):
+        for name in ("qk_norm", "use_value_residual", "use_canon_layers", "residual_init_scale"):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"{name} must be a bool, got {getattr(self, name)!r}")
+        if self.gated_attention is not None and self.gated_attention not in _ALLOWED_GATED_ATTENTION:
+            raise ValueError(
+                f"gated_attention must be None or one of {_ALLOWED_GATED_ATTENTION}, "
+                f"got {self.gated_attention!r}"
+            )
+        if self.canon_kernel_size < 2:
+            raise ValueError(f"canon_kernel_size must be >= 2, got {self.canon_kernel_size}")
         if not (isinstance(self.init_std, (int, float)) and not isinstance(self.init_std, bool)
                 and math.isfinite(self.init_std) and self.init_std > 0):
             raise ValueError(f"init_std must be a positive finite number, got {self.init_std!r}")

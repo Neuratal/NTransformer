@@ -374,7 +374,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--sequence-length", type=int, default=None)
     p.add_argument("--grad-accum", type=int, default=None)
-    p.add_argument("--optimizer", default=None, choices=["adamw", "muon", "adamw_int8", "sgd"])
+    p.add_argument(
+        "--optimizer",
+        default=None,
+        choices=["adamw", "adamw_int8", "adamw_mini", "muon", "muon_pe", "normuon", "sgd"],
+    )
+    p.add_argument("--fp8", action="store_true", help="enable native sm_89+ FP8 E4M3 training")
+    p.add_argument("--step-in-backward", action="store_true", help="enable L2-hot in-backward updates + fused MoE dW+MiniAdamW")
     p.add_argument("--learning-rate", type=float, default=None)
     p.add_argument("--warmup-steps", type=int, default=None)
     p.add_argument("--eval-every-steps", type=int, default=50)
@@ -493,7 +499,9 @@ def run_quota_aware_training(args: argparse.Namespace) -> dict[str, Any]:
                 grad_clip_norm=1.0,
                 gradient_accumulation_steps=grad_accum,
                 optimizer=opt_name,
+                step_in_backward=bool(getattr(args, "step_in_backward", False)),
                 precision=precision,
+                fp8=bool(getattr(args, "fp8", False)),
                 allow_tf32=True,
                 eval_every_steps=args.eval_every_steps,
                 log_every_steps=1 if (args.max_steps <= 50 or quota_s < 60) else args.log_every_steps,

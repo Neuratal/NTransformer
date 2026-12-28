@@ -25,19 +25,25 @@ if _HAS_TRITON:
         N, I,
         BLOCK_M: tl.constexpr,
         BLOCK_I: tl.constexpr,
+        EVEN_I: tl.constexpr,
     ):
         pid_m = tl.program_id(0)
         pid_i = tl.program_id(1)
         rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         cols = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
-        mask = (rows[:, None] < N) & (cols[None, :] < I)
-
+        mask_m = rows[:, None] < N
         base_gu = GU_ptr + rows[:, None] * stride_gu_row + cols[None, :]
-        gate = tl.load(base_gu, mask=mask, other=0.0).to(tl.float32)
-        up = tl.load(base_gu + I, mask=mask, other=0.0).to(tl.float32)
-        sig = tl.sigmoid(gate)
-        out = (gate * sig) * up
-        tl.store(OUT_ptr + rows[:, None] * stride_out_row + cols[None, :], out, mask=mask)
+        if EVEN_I:
+            gate = tl.load(base_gu, mask=mask_m, other=0.0).to(tl.float32)
+            up = tl.load(base_gu + I, mask=mask_m, other=0.0).to(tl.float32)
+            out = (gate * tl.sigmoid(gate)) * up
+            tl.store(OUT_ptr + rows[:, None] * stride_out_row + cols[None, :], out, mask=mask_m)
+        else:
+            mask = mask_m & (cols[None, :] < I)
+            gate = tl.load(base_gu, mask=mask, other=0.0).to(tl.float32)
+            up = tl.load(base_gu + I, mask=mask, other=0.0).to(tl.float32)
+            out = (gate * tl.sigmoid(gate)) * up
+            tl.store(OUT_ptr + rows[:, None] * stride_out_row + cols[None, :], out, mask=mask)
 
     @triton.jit
     def _swiglu_bwd_kernel(
@@ -46,26 +52,36 @@ if _HAS_TRITON:
         N, I,
         BLOCK_M: tl.constexpr,
         BLOCK_I: tl.constexpr,
+        EVEN_I: tl.constexpr,
     ):
         pid_m = tl.program_id(0)
         pid_i = tl.program_id(1)
         rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         cols = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
-        mask = (rows[:, None] < N) & (cols[None, :] < I)
-
-        dy = tl.load(DY_ptr + rows[:, None] * stride_dy_row + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        mask_m = rows[:, None] < N
         base_gu = GU_ptr + rows[:, None] * stride_gu_row + cols[None, :]
-        gate = tl.load(base_gu, mask=mask, other=0.0).to(tl.float32)
-        up = tl.load(base_gu + I, mask=mask, other=0.0).to(tl.float32)
-
-        sig = tl.sigmoid(gate)
-        silu_g = gate * sig
-        d_up = dy * silu_g
-        d_gate = dy * up * sig * (1.0 + gate * (1.0 - sig))
-
         base_dgu = DGU_ptr + rows[:, None] * stride_dgu_row + cols[None, :]
-        tl.store(base_dgu, d_gate, mask=mask)
-        tl.store(base_dgu + I, d_up, mask=mask)
+        if EVEN_I:
+            dy = tl.load(DY_ptr + rows[:, None] * stride_dy_row + cols[None, :], mask=mask_m, other=0.0).to(tl.float32)
+            gate = tl.load(base_gu, mask=mask_m, other=0.0).to(tl.float32)
+            up = tl.load(base_gu + I, mask=mask_m, other=0.0).to(tl.float32)
+            sig = tl.sigmoid(gate)
+            silu_g = gate * sig
+            d_up = dy * silu_g
+            d_gate = dy * up * sig * (1.0 + gate * (1.0 - sig))
+            tl.store(base_dgu, d_gate, mask=mask_m)
+            tl.store(base_dgu + I, d_up, mask=mask_m)
+        else:
+            mask = mask_m & (cols[None, :] < I)
+            dy = tl.load(DY_ptr + rows[:, None] * stride_dy_row + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            gate = tl.load(base_gu, mask=mask, other=0.0).to(tl.float32)
+            up = tl.load(base_gu + I, mask=mask, other=0.0).to(tl.float32)
+            sig = tl.sigmoid(gate)
+            silu_g = gate * sig
+            d_up = dy * silu_g
+            d_gate = dy * up * sig * (1.0 + gate * (1.0 - sig))
+            tl.store(base_dgu, d_gate, mask=mask)
+            tl.store(base_dgu + I, d_up, mask=mask)
 
 
 class _TritonSwiGLUFn(torch.autograd.Function):
@@ -78,13 +94,14 @@ class _TritonSwiGLUFn(torch.autograd.Function):
         N = gu_2d.size(0)
         out = torch.empty((N, I), device=gate_up.device, dtype=gate_up.dtype)
         if N > 0 and I > 0:
-            BLOCK_M, BLOCK_I = 16, 128
+            BLOCK_M, BLOCK_I = 8, 256
             grid = (triton.cdiv(N, BLOCK_M), triton.cdiv(I, BLOCK_I))
             _swiglu_fwd_kernel[grid](
                 gu_2d, out,
                 gu_2d.stride(0), out.stride(0),
                 N, I,
                 BLOCK_M=BLOCK_M, BLOCK_I=BLOCK_I,
+                EVEN_I=(I % BLOCK_I == 0),
                 num_warps=4,
             )
         ctx.save_for_backward(gu_2d)
@@ -99,13 +116,14 @@ class _TritonSwiGLUFn(torch.autograd.Function):
         dy_2d = grad_out.contiguous().view(-1, I)
         d_gu = torch.empty_like(gu_2d)
         if N > 0 and I > 0:
-            BLOCK_M, BLOCK_I = 16, 128
+            BLOCK_M, BLOCK_I = 8, 256
             grid = (triton.cdiv(N, BLOCK_M), triton.cdiv(I, BLOCK_I))
             _swiglu_bwd_kernel[grid](
                 dy_2d, gu_2d, d_gu,
                 dy_2d.stride(0), gu_2d.stride(0), d_gu.stride(0),
                 N, I,
                 BLOCK_M=BLOCK_M, BLOCK_I=BLOCK_I,
+                EVEN_I=(I % BLOCK_I == 0),
                 num_warps=4,
             )
         return d_gu.view(ctx.orig_shape)
@@ -122,13 +140,14 @@ def _swiglu_fwd_infer(gate_up: torch.Tensor) -> torch.Tensor:
         if N == 1:
             BLOCK_M, BLOCK_I = 1, 256
         else:
-            BLOCK_M, BLOCK_I = 16, 128
+            BLOCK_M, BLOCK_I = 8, 256
         grid = (triton.cdiv(N, BLOCK_M), triton.cdiv(I, BLOCK_I))
         _swiglu_fwd_kernel[grid](
             gu_2d, out,
             gu_2d.stride(0), out.stride(0),
             N, I,
             BLOCK_M=BLOCK_M, BLOCK_I=BLOCK_I,
+            EVEN_I=(I % BLOCK_I == 0),
             num_warps=4,
         )
     return out.view(*orig_shape[:-1], I)

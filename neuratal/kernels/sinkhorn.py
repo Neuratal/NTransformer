@@ -131,7 +131,7 @@ class _TritonSinkhornFn(torch.autograd.Function):
             V_hist = P
 
         if M > 0:
-            BM = 64 if N <= 4 else 32
+            BM = 1 if M == 1 else (64 if N <= 4 else 32)
             _sinkhorn_fwd_kernel[(triton.cdiv(M, BM),)](
                 flat,
                 P,
@@ -143,7 +143,7 @@ class _TritonSinkhornFn(torch.autograd.Function):
                 ITERS=iters,
                 BM=BM,
                 SAVE_HISTORY=needs_grad,
-                num_warps=4,
+                num_warps=1 if BM == 1 else 4,
             )
 
         if needs_grad:
@@ -162,7 +162,7 @@ class _TritonSinkhornFn(torch.autograd.Function):
         M = dP.size(0)
         dLogits = torch.empty_like(dP)
         if M > 0:
-            BM = 64 if N <= 4 else 32
+            BM = 1 if M == 1 else (64 if N <= 4 else 32)
             _sinkhorn_bwd_kernel[(triton.cdiv(M, BM),)](
                 dP,
                 L_final,
@@ -173,7 +173,7 @@ class _TritonSinkhornFn(torch.autograd.Function):
                 N=N,
                 ITERS=iters,
                 BM=BM,
-                num_warps=4,
+                num_warps=1 if BM == 1 else 4,
             )
         return dLogits.to(ctx.orig_dtype).reshape(ctx.orig_shape), None
 
@@ -187,10 +187,10 @@ def _sinkhorn_fwd_infer(logits: torch.Tensor, iters: int) -> torch.Tensor:
     M = flat.size(0)
     P = torch.empty_like(flat)
     if M > 0:
-        BM = 64 if N <= 4 else 32
+        BM = 1 if M == 1 else (64 if N <= 4 else 32)
         _sinkhorn_fwd_kernel[(triton.cdiv(M, BM),)](
             flat, P, P, P, P, M,
-            N=N, ITERS=iters, BM=BM, SAVE_HISTORY=False, num_warps=4,
+            N=N, ITERS=iters, BM=BM, SAVE_HISTORY=False, num_warps=1 if BM == 1 else 4,
         )
     return P.reshape(orig_shape)
 

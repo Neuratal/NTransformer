@@ -25,4 +25,5 @@ benchmark_results/. Decisions live in `registry/best_version.json` and the
 per-version CHANGELOG.
 
 | v1.4.0 | `ee7ea0e` | First public release; Apache-2.0, docs complete, 16K/32K long context | public release |
-| v2.0.0 | `perf/training-optimization` → `master` | Public v2.0.0 release: Triton Cut-CE, single-pass `Int8AdamW` (13× opt), fused `MuonAdamW`, zero-sync Grouped-GEMM MoE, Gated DeltaNet + mHC/Sinkhorn, `flex_attention` softcap (6.17×), fp32 fused grad-norm; 551 tests passed; verified on RTX 4060 Laptop (20h 03m real pretrain) | **public release (latest)** |
+| v2.0.0 | `5b284cf` | First v2 public release: Triton Cut-CE, single-pass `Int8AdamW` (13× opt), fused `MuonAdamW`, zero-sync Grouped-GEMM MoE, Gated DeltaNet + mHC/Sinkhorn, `flex_attention` softcap (6.17×), fp32 fused grad-norm; 551 tests passed; verified on RTX 4060 Laptop (20h 03m real pretrain) | public release (superseded) |
+| v2.2.1 | `master` | **v2.1 + v2.2 + v2.2.1 overhaul:** Native `sm_89+` FP8 E4M3 + fused `FP8SwiGLU`, custom `MiniAdamW` (`266.5 GB/s`) + `step_in_backward`, fused MoE `bwd_dw+MiniAdamW`, Coarse FP8 MoE (`+36.7%`), chunked BF16 `Muon PE(4)` (`−50%` state VRAM), G1 Gated Attention, Canon-ABCD, GDN WY Schur-inverse (`7.17×`), `1,140+ tok/s` CUDA-graph decode, MoE 1.8B fitting on 8 GB VRAM; **574 passed, 3 skipped** | **public release (latest)** |

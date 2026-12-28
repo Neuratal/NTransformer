@@ -4,19 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neuratal-transformer"
-version = "2.0.0"
-description = "Neuratal NTransformer v2.0.0: fast, transparent PyTorch decoder-only Transformer & training engine with custom Triton kernels (Cut Cross-Entropy, Int8AdamW, Persistent Grouped-GEMM MoE, GQA, RoPE, SwiGLU, Gated DeltaNet, mHC) built to train seriously on a single 8 GB GPU."
+version = "2.2.1"
+description = "Neuratal NTransformer v2.2.1: ultra-fast PyTorch + Triton LLM training & decode engine with native Ada/Hopper FP8 E4M3 + FP8SwiGLU, custom MiniAdamW (266.5 GB/s), BF16 Muon PE(4), Cut-CE, Coarse/Grouped-GEMM MoE, G1 Gated Attention, Canon, and Gated DeltaNet — verified on 8 GB VRAM."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 authors = [{ name = "Neuratal Transformer Contributors" }]
 keywords = [
     "transformer", "pytorch", "llm", "llm-training", "language-model",
-    "decoder-only", "triton", "triton-kernels", "cut-cross-entropy",
-    "int8-adamw", "muon", "moe", "mixture-of-experts", "grouped-gemm",
-    "gated-deltanet", "mhc", "llama", "gqa", "rope", "swiglu", "rmsnorm",
-    "kv-cache", "flash-attention", "flex-attention", "8gb-vram",
-    "tokenizer", "ntokenizer", "open-source", "neuratal", "ntransformer",
+    "decoder-only", "triton", "triton-kernels", "fp8", "fp8-training",
+    "cut-cross-entropy", "mini-adamw", "int8-adamw", "muon", "polar-express",
+    "moe", "mixture-of-experts", "grouped-gemm", "gated-deltanet", "mhc",
+    "gated-attention", "canon", "llama", "gqa", "rope", "swiglu", "rmsnorm",
+    "kv-cache", "cuda-graphs", "flash-attention", "flex-attention",
+    "8gb-vram", "tokenizer", "ntokenizer", "open-source", "neuratal", "ntransformer",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

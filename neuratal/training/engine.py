@@ -219,10 +219,14 @@ class _CUDAPrefetchIterator:
         return batch
 
 
+from neuratal.kernels.fp8 import enable_fp8_training, update_fp8_scales
+from neuratal.kernels.moe_grouped import moe_inplace_grad_accum
 from neuratal.model.model import NeuratalModel
 from neuratal.training.chunked_linear_ce import chunked_linear_cross_entropy
 from neuratal.training.optim import (
     Int8AdamW,
+    MiniAdamW,
+    MuonAdamW,
     WarmupCosineSchedule,
     WarmupStableDecaySchedule,
     build_optimizer,
@@ -244,7 +248,10 @@ class TrainConfig:
     weight_decay: float = 0.1
     grad_clip_norm: float = 1.0
     gradient_accumulation_steps: int = 4
-    optimizer: str = "adamw"                 # "adamw" | "muon" | "adamw_int8" | "sgd"
+    optimizer: str = "adamw"                 # "adamw" | "muon" | "muon_pe" | "normuon" | "adamw_int8" | "adamw_mini" | "sgd"
+    muon_ns_steps: int = 5
+    muon_momentum_dtype: str = "auto"        # "auto" (bf16 on CUDA bf16 weights) | "bfloat16" | "float32"
+    step_in_backward: bool = False           # L2-hot in-backward updates + fused MoE dW+MiniAdamW (single-GPU)
     scheduler: str = "warmup_cosine"         # "warmup_cosine" | "wsd"
     wsd_decay_steps: int = 0
     grad_spike_threshold: Optional[float] = None
@@ -256,6 +263,7 @@ class TrainConfig:
     elastic_distill_coef: float = 0.0
     # precision
     precision: str = "bfloat16"  # "float32" | "bfloat16" | "float16"
+    fp8: bool = False            # native sm_89+ FP8 E4M3 training (FP8Linear + fused FP8SwiGLU)
     allow_tf32: bool = True
     # validation / logging
     eval_every_steps: int = 200
@@ -532,11 +540,36 @@ def train(
         )
     train_module = ddp_model if ddp_model is not None else model
 
+    core = model.module if hasattr(model, "module") else model
+    use_amp = cfg.precision in ("bfloat16", "float16") and _device_of(model).type == "cuda"
+    amp_dtype = torch.bfloat16 if cfg.precision == "bfloat16" else torch.float16
+    use_scaler = cfg.precision == "float16" and _device_of(model).type == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
+    if cfg.fp8:
+        enable_fp8_training(core)
+
+    use_in_bwd = False
+    if cfg.step_in_backward:
+        opt_l = cfg.optimizer.lower()
+        if ddp_model is not None or use_scaler or opt_l not in ("adamw_int8", "adamw_mini", "mini_adamw"):
+            warnings.warn(
+                "step_in_backward requires single-GPU without FP16 GradScaler and optimizer in "
+                "('adamw_mini', 'adamw_int8'); falling back to standard optimizer.step().",
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            use_in_bwd = True
+
     optimizer = build_optimizer(
         train_module,
         name=cfg.optimizer,
         learning_rate=cfg.learning_rate,
         weight_decay=cfg.weight_decay,
+        muon_ns_steps=cfg.muon_ns_steps,
+        muon_momentum_dtype=cfg.muon_momentum_dtype,
+        step_in_backward=use_in_bwd,
     )
     requested_total = max_steps or cfg.max_steps
     sched_cls = WarmupStableDecaySchedule if cfg.scheduler == "wsd" else WarmupCosineSchedule
@@ -554,27 +587,26 @@ def train(
     else:
         scheduler = sched_cls(optimizer, warmup_steps=cfg.warmup_steps,
                               total_steps=requested_total, min_lr_ratio=cfg.min_lr_ratio, **sched_kwargs)
-    use_amp = cfg.precision in ("bfloat16", "float16") and _device_of(model).type == "cuda"
-    amp_dtype = torch.bfloat16 if cfg.precision == "bfloat16" else torch.float16
-    use_scaler = cfg.precision == "float16" and _device_of(model).type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
     enable_tf32 = _device_of(model).type == "cuda" and cfg.allow_tf32 and cfg.precision != "float32"
-    core = model.module if hasattr(model, "module") else model
 
     pin_pcores = bool(cfg.pin_pcores and world_size == 1 and _device_of(model).type == "cuda")
     gc_guard = bool(cfg.gc_pause_guard and _device_of(model).type == "cuda")
-    with _tf32_context(enable_tf32), _hybrid_pcore_affinity(pin_pcores), _training_gc_context(gc_guard):
-        return _run_train_loop(
-            model, train_module, ddp_model, core, optimizer, scheduler,
-            train_data, val_data, cfg, is_main, use_amp, amp_dtype, use_scaler,
-            scaler, requested_total, resume_from,
-        )
+    try:
+        with _tf32_context(enable_tf32), _hybrid_pcore_affinity(pin_pcores), _training_gc_context(gc_guard):
+            return _run_train_loop(
+                model, train_module, ddp_model, core, optimizer, scheduler,
+                train_data, val_data, cfg, is_main, use_amp, amp_dtype, use_scaler,
+                scaler, requested_total, resume_from, use_in_bwd=use_in_bwd,
+            )
+    finally:
+        if hasattr(optimizer, "close"):
+            optimizer.close()
 
 
 def _run_train_loop(
     model, train_module, ddp_model, core, optimizer, scheduler,
     train_data, val_data, cfg, is_main, use_amp, amp_dtype, use_scaler,
-    scaler, requested_total, resume_from,
+    scaler, requested_total, resume_from, *, use_in_bwd: bool = False,
 ):
 
     out_dir = Path(cfg.out_dir)
@@ -708,6 +740,17 @@ def _run_train_loop(
         if cfg.quota_active_seconds is not None and cfg.quota_active_seconds > 0
         else None
     )
+    _clip_inv_scale_buf: Optional[torch.Tensor] = None
+    _clip_found_inf_buf: Optional[torch.Tensor] = None
+    _opt_is_fused_adamw = (
+        isinstance(optimizer, torch.optim.AdamW)
+        and bool(optimizer.defaults.get("fused", False))
+        and _device_of(model).type == "cuda"
+    )
+    if _opt_is_fused_adamw:
+        _clip_inv_scale_buf = torch.ones((), device=_device_of(model), dtype=torch.float32)
+        _clip_found_inf_buf = torch.zeros((), device=_device_of(model), dtype=torch.float32)
+
     while global_step < total_steps:
         if (cfg.deadline_unix is not None and time.time() > cfg.deadline_unix) or (
             active_deadline is not None and time.perf_counter() > active_deadline
@@ -726,7 +769,8 @@ def _run_train_loop(
             )
         step = global_step + 1  # optimizer-step index used for logs/cadence
         model.train()
-        optimizer.zero_grad(set_to_none=True)
+        if not use_in_bwd:
+            optimizer.zero_grad(set_to_none=True)
         # Accumulators stay as detached tensors; no per-micro-step host sync.
         main_sum = torch.zeros((), device=_device_of(model))
         aux_sum = torch.zeros((), device=_device_of(model))
@@ -763,10 +807,22 @@ def _run_train_loop(
                         else lm_loss.new_zeros(())
                     )
                     loss = lm_loss + aux_loss + z_loss
-                if use_scaler:
-                    scaler.scale(loss / cfg.gradient_accumulation_steps).backward()
-                else:
-                    (loss / cfg.gradient_accumulation_steps).backward()
+                use_moe_inplace_ga = (
+                    ddp_model is None
+                    and cfg.gradient_accumulation_steps > 1
+                    and micro_idx > 0
+                    and not cfg.elastic_training
+                )
+                if use_in_bwd:
+                    optimizer.begin_in_backward_step(
+                        active=(micro_idx == cfg.gradient_accumulation_steps - 1),
+                        grad_clip=cfg.grad_clip_norm,
+                    )
+                with moe_inplace_grad_accum(use_moe_inplace_ga):
+                    if use_scaler:
+                        scaler.scale(loss / cfg.gradient_accumulation_steps).backward()
+                    else:
+                        (loss / cfg.gradient_accumulation_steps).backward()
             tokens_seen += ids.numel()
             micro_done += 1
             main_sum = main_sum + lm_loss.detach()
@@ -792,7 +848,14 @@ def _run_train_loop(
                         stats_sum["z"] += moe_stats.z_loss.detach()
                     stats_sum["num_assignments"] += int(moe_stats.num_assignments)
 
-        if use_scaler:
+        if use_in_bwd:
+            optimizer.step()
+            gn_val = optimizer.last_in_backward_grad_norm()
+            grad_norm = gn_val
+            is_finite = math.isfinite(gn_val)
+            spike = False
+            skipped = False
+        elif use_scaler:
             scaler.unscale_(optimizer)
             grad_norm, gn_val = fast_clip_grad_norm_(
                 train_module.parameters(), cfg.grad_clip_norm, return_float=True
@@ -815,7 +878,8 @@ def _run_train_loop(
                 skipped = not is_finite
         else:
             defer_clip_scale = (
-                isinstance(optimizer, Int8AdamW)
+                cfg.grad_clip_norm > 0.0
+                and (isinstance(optimizer, (Int8AdamW, MiniAdamW, MuonAdamW)) or _opt_is_fused_adamw)
                 and (torch.nn.utils.clip_grad_norm_ is _ORIG_CLIP_GRAD_NORM)
             )
             grad_norm, gn_val = fast_clip_grad_norm_(
@@ -834,7 +898,22 @@ def _run_train_loop(
                 if defer_clip_scale:
                     max_n = float(cfg.grad_clip_norm)
                     clip_scale = (max_n / (gn_val + 1e-6)) if (max_n >= 0.0 and gn_val > max_n) else 1.0
-                    optimizer.step(grad_scale=min(1.0, clip_scale))
+                    clip_scale = min(1.0, clip_scale)
+                    if _opt_is_fused_adamw:
+                        if clip_scale < 1.0 and clip_scale > 0.0:
+                            _clip_inv_scale_buf.fill_(1.0 / clip_scale)
+                            optimizer.grad_scale = _clip_inv_scale_buf
+                            optimizer.found_inf = _clip_found_inf_buf
+                        else:
+                            optimizer.grad_scale = None
+                            optimizer.found_inf = None
+                        try:
+                            optimizer.step()
+                        finally:
+                            optimizer.grad_scale = None
+                            optimizer.found_inf = None
+                    else:
+                        optimizer.step(grad_scale=clip_scale)
                 else:
                     optimizer.step()
                 skipped = False
@@ -858,6 +937,8 @@ def _run_train_loop(
             })
             continue
         grad_norm_ema = gn_val if grad_norm_ema is None else (0.9 * grad_norm_ema + 0.1 * gn_val)
+        if cfg.fp8:
+            update_fp8_scales(core)
         scheduler.step()
         core.update_moe_biases()
         global_step += 1

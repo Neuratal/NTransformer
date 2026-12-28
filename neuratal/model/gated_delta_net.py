@@ -20,6 +20,11 @@ from neuratal.kernels.gdn_chunk import (
     triton_gdn_chunk_scan,
     triton_gdn_decode_step,
 )
+from neuratal.kernels.gdn_wy import (
+    can_use_triton_gdn_wy,
+    triton_gdn_out_norm_gate,
+    triton_gdn_wy_prep,
+)
 from neuratal.kernels.rmsnorm import triton_rmsnorm
 
 _GDN_MASK_CACHE: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -316,6 +321,33 @@ class GatedDeltaNetAttention(nn.Module):
             if past_key_values is not None:
                 past_key_values.mark_pending(1)
             return self.o_proj(out_flat).to(x.dtype)
+
+        if seq_len > 1 and can_use_triton_gdn_wy(q_raw, chunk_size=64):
+            scan_dtype = (
+                torch.get_autocast_dtype("cuda")
+                if (x.is_cuda and torch.is_autocast_enabled("cuda"))
+                else x.dtype
+            )
+            if scan_dtype not in (torch.float32, torch.bfloat16, torch.float16):
+                scan_dtype = torch.float32
+            W_nc, V_nc, QS_nc, KS_nc, QKD_nc, EXPG_nc = triton_gdn_wy_prep(
+                q_raw, k_raw, v_raw, alpha_raw, beta_raw,
+                chunk_size=64, scan_dtype=scan_dtype,
+            )
+            fused = triton_gdn_chunk_scan(
+                W_nc, V_nc, QS_nc, KS_nc, QKD_nc, EXPG_nc,
+                state.reshape(batch * self.num_heads, d, d),
+            )
+            if fused is not None:
+                out_nc, S_bh = fused
+                state = S_bh.reshape(batch, self.num_heads, d, d)
+                if past_key_values is not None:
+                    past_key_values.write_layer(layer_idx, state)
+                    past_key_values.mark_pending(seq_len)
+                out_flat = triton_gdn_out_norm_gate(
+                    out_nc, gate_raw, self.out_norm.weight, self.out_norm.eps, scan_dtype,
+                )
+                return self.o_proj(out_flat).to(x.dtype)
 
         alpha = torch.sigmoid(alpha_raw.float())
         beta = torch.sigmoid(beta_raw.float())

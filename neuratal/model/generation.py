@@ -190,8 +190,20 @@ def _generate_cuda_graph(
     generated[:, :prompt_len] = input_ids
     cur_len = prompt_len
 
-    session = GraphDecodeSession(model, input_ids, max_new_tokens)
+    fast_greedy = (not do_sample) and (repetition_penalty == 1.0)
+    session = GraphDecodeSession(model, input_ids, max_new_tokens, greedy=fast_greedy)
     try:
+        if fast_greedy:
+            next_tokens = session.prefill_logits.argmax(dim=-1)
+            for step in range(max_new_tokens):
+                generated[:, cur_len] = next_tokens
+                cur_len += 1
+                if eos_token_id is not None and int(next_tokens.item()) == eos_token_id:
+                    break
+                if step + 1 < max_new_tokens:
+                    next_tokens = session.step_greedy(next_tokens)
+            return generated[:, :cur_len]
+
         logits = session.prefill_logits.unsqueeze(0) if session.prefill_logits.dim() == 1 else session.prefill_logits  # [1, vocab] fp32
         for step in range(max_new_tokens):
             step_logits = logits

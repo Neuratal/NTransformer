@@ -336,9 +336,9 @@ def triton_decode_attention(
     if num_splits is None:
         if has_len_ptr:
             num_splits = 8
-        elif kv_len <= 128:
+        elif kv_len <= 1024:
             num_splits = 1
-        elif kv_len <= 512:
+        elif kv_len <= 2048:
             num_splits = 4
         else:
             num_splits = 8

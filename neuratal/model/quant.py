@@ -135,8 +135,14 @@ def triton_w8a16_linear(
         has_bias = bias is not None
         bias_t = bias if has_bias else weight_scale
         if M <= 8:
-            BLOCK_N = 8 if N <= 1024 else 16
-            BLOCK_K = 128 if K >= 128 else 64
+            if M == 1 and K >= 256 and N >= 128:
+                BLOCK_N = 4
+                BLOCK_K = 256
+                nw = 2
+            else:
+                BLOCK_N = 8 if N <= 1024 else 16
+                BLOCK_K = 128 if K >= 128 else 64
+                nw = 4
             grid = (M, triton.cdiv(N, BLOCK_N))
             _w8a16_gemv_kernel[grid](
                 x_2d, weight_int8, weight_scale, bias_t, out,
@@ -144,7 +150,7 @@ def triton_w8a16_linear(
                 x_2d.stride(0), weight_int8.stride(0), out.stride(0),
                 HAS_BIAS=has_bias,
                 BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
-                num_warps=4,
+                num_warps=nw,
             )
         else:
             BLOCK_M = 64 if M >= 32 else 16

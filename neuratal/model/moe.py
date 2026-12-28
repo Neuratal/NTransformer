@@ -45,6 +45,11 @@ import torch.nn.functional as F
 from torch import nn
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.decode_gemv import (
+    can_use_triton_moe_router_decode,
+    triton_moe_decode_router_topk,
+)
+from neuratal.kernels.fp8 import FP8Linear, fp8_swiglu_mlp_padded
 from neuratal.kernels.moe_grouped import (
     _HAS_TRITON,
     _dtype_code,
@@ -52,6 +57,9 @@ from neuratal.kernels.moe_grouped import (
     triton_grouped_linear,
     triton_grouped_w8a16_linear,
     triton_moe_decode_single,
+    triton_moe_gather,
+    triton_moe_inv_perm,
+    triton_moe_weighted_combine,
     weights_support_triton_grouped_moe,
 )
 from neuratal.kernels.swiglu import triton_swiglu
@@ -265,6 +273,22 @@ class MoEFFN(nn.Module):
         x_2d = x.reshape(1, self.hidden_size)
         E_eff = self._slice_num_experts if self._slice_num_experts is not None else self.num_experts
         k_eff = min(self._slice_top_k if self._slice_top_k is not None else self.top_k, E_eff)
+        if can_use_triton_moe_router_decode(x_2d, E_eff, k_eff):
+            if hasattr(self.router, "weight_int8"):
+                rw = self.router.weight_int8
+                rs = self.router.weight_scale
+            else:
+                rw = self.router.weight
+                rs = None
+            topk_idx, topk_w = triton_moe_decode_router_topk(
+                x_2d, rw,
+                E_eff=E_eff, k_eff=k_eff,
+                router_type=self.router_type,
+                expert_bias=self.expert_bias,
+                router_scale=rs,
+            )
+            out = self._run_triton_decode_1tok(x_2d, topk_idx, topk_w, E_eff)
+            return out.reshape(1, 1, self.hidden_size)
         router_w = self.router.weight[:E_eff].float() if E_eff < self.num_experts else self.router.weight.float()
         logits = F.linear(x_2d.float(), router_w)
         probs = torch.sigmoid(logits) if self.router_type == "sigmoid_topk" else torch.softmax(logits, dim=-1)
@@ -384,8 +408,6 @@ class MoEFFN(nn.Module):
         if self.training and self.expert_bias is not None and E_eff == self.num_experts:
             self._last_counts = counts.detach() if self._last_counts is None else (self._last_counts + counts.detach())
         order = torch.argsort(flat_indices.to(torch.int32) if E_eff <= 32767 else flat_indices, stable=True)
-        sorted_tokens = torch.div(order, k_eff, rounding_mode="floor")
-        sorted_weights = flat_weights.index_select(0, order)
 
         # Fast zero-sync Triton Pointer-Table Grouped GEMM path (CUDA bf16/fp16, no capacity dropping)
         work_dtype = (
@@ -437,12 +459,19 @@ class MoEFFN(nn.Module):
             )
 
         total_assignments = num_tokens * k_eff
+        use_zero_atomic_permute = self.hidden_size <= 4096
         if use_grouped_w8a16:
             offs = torch.zeros(E_eff + 1, device=device, dtype=torch.int32)
             offs[1:] = counts_i64.cumsum(dim=0).to(torch.int32)
-            gathered = x.index_select(0, sorted_tokens)
-            if gathered.dtype != work_dtype:
-                gathered = gathered.to(work_dtype)
+            if use_zero_atomic_permute:
+                inv_order = triton_moe_inv_perm(order)
+                gathered = triton_moe_gather(x, order, inv_order, k_eff, work_dtype)
+            else:
+                sorted_tokens = torch.div(order, k_eff, rounding_mode="floor")
+                sorted_weights = flat_weights.index_select(0, order)
+                gathered = x.index_select(0, sorted_tokens)
+                if gathered.dtype != work_dtype:
+                    gathered = gathered.to(work_dtype)
             gu_w = [self.experts[e].gate_up_proj.weight_int8 for e in range(E_eff)]
             gu_s = [self.experts[e].gate_up_proj.weight_scale for e in range(E_eff)]
             dn_w = [self.experts[e].down_proj.weight_int8 for e in range(E_eff)]
@@ -461,31 +490,84 @@ class MoEFFN(nn.Module):
                 act, offs, dn_w_ptrs, dn_s_ptrs,
                 E=E_eff, N_out=self.hidden_size, K_in=self.expert_hidden_dim, scale_dtype=s_dtype,
             )
-            contrib = expert_out * sorted_weights.to(expert_out.dtype).unsqueeze(-1)
-            out = x.new_zeros((num_tokens, self.hidden_size), dtype=contrib.dtype)
-            out = out.index_add(0, sorted_tokens, contrib)
-            if out.dtype != x.dtype:
-                out = out.to(x.dtype)
+            if use_zero_atomic_permute:
+                out = triton_moe_weighted_combine(expert_out, topk_weights, inv_order, x.dtype)
+            else:
+                contrib = expert_out * sorted_weights.to(expert_out.dtype).unsqueeze(-1)
+                out = x.new_zeros((num_tokens, self.hidden_size), dtype=contrib.dtype)
+                out = out.index_add(0, sorted_tokens, contrib)
+                if out.dtype != x.dtype:
+                    out = out.to(x.dtype)
             dropped = x.new_zeros((), dtype=torch.float32)
         elif use_grouped_triton:
             # Build [E_eff + 1] int32 boundary offsets entirely on GPU (ZERO host sync!)
             offs = torch.zeros(E_eff + 1, device=device, dtype=torch.int32)
             offs[1:] = counts_i64.cumsum(dim=0).to(torch.int32)
-            gathered = x.index_select(0, sorted_tokens)
-            if gathered.dtype != work_dtype:
-                gathered = gathered.to(work_dtype)
-            gu_ptrs = self._get_weight_ptrs("gu", gu_weights)
-            dn_ptrs = self._get_weight_ptrs("dn", dn_weights)
-            gate_up = triton_grouped_linear(gathered, offs, gu_ptrs, gu_weights)
-            act = triton_swiglu(gate_up)
-            expert_out = triton_grouped_linear(act, offs, dn_ptrs, dn_weights)
-            contrib = expert_out * sorted_weights.to(expert_out.dtype).unsqueeze(-1)
-            out = x.new_zeros((num_tokens, self.hidden_size), dtype=contrib.dtype)
-            out = out.index_add(0, sorted_tokens, contrib)
-            if out.dtype != x.dtype:
-                out = out.to(x.dtype)
+            if use_zero_atomic_permute:
+                inv_order = triton_moe_inv_perm(order)
+                gathered = triton_moe_gather(x, order, inv_order, k_eff, work_dtype)
+            else:
+                sorted_tokens = torch.div(order, k_eff, rounding_mode="floor")
+                sorted_weights = flat_weights.index_select(0, order)
+                gathered = x.index_select(0, sorted_tokens)
+                if gathered.dtype != work_dtype:
+                    gathered = gathered.to(work_dtype)
+            e0 = self.experts[0]
+            use_fp8_experts = (
+                self.training
+                and torch.is_grad_enabled()
+                and E_eff <= 8
+                and total_assignments >= E_eff * 1024
+                and isinstance(e0.gate_up_proj, FP8Linear)
+                and isinstance(e0.down_proj, FP8Linear)
+                and e0.gate_up_proj._fp8_enabled
+                and e0.down_proj._fp8_enabled
+                and e0.gate_up_proj._scale_x is not None
+                and e0.down_proj._scale_x is not None
+                and getattr(e0, "canon_d", None) is None
+                and work_dtype in (torch.bfloat16, torch.float16)
+                and (self.hidden_size % 16 == 0)
+                and (self.expert_hidden_dim % 16 == 0)
+            )
+            if use_fp8_experts:
+                counts_list = counts_i64.tolist()
+                chunks: list[torch.Tensor] = []
+                cursor = 0
+                for e_idx in range(E_eff):
+                    cnt = counts_list[e_idx]
+                    if cnt > 0:
+                        exp = self.experts[e_idx]
+                        chunks.append(
+                            fp8_swiglu_mlp_padded(
+                                gathered[cursor : cursor + cnt],
+                                exp.gate_up_proj,
+                                exp.down_proj,
+                            )
+                        )
+                        cursor += cnt
+                expert_out = (
+                    torch.cat(chunks, dim=0)
+                    if len(chunks) > 1
+                    else (chunks[0] if chunks else gathered.new_empty((0, self.hidden_size)))
+                )
+            else:
+                gu_ptrs = self._get_weight_ptrs("gu", gu_weights)
+                dn_ptrs = self._get_weight_ptrs("dn", dn_weights)
+                gate_up = triton_grouped_linear(gathered, offs, gu_ptrs, gu_weights)
+                act = triton_swiglu(gate_up)
+                expert_out = triton_grouped_linear(act, offs, dn_ptrs, dn_weights)
+            if use_zero_atomic_permute:
+                out = triton_moe_weighted_combine(expert_out, topk_weights, inv_order, x.dtype)
+            else:
+                contrib = expert_out * sorted_weights.to(expert_out.dtype).unsqueeze(-1)
+                out = x.new_zeros((num_tokens, self.hidden_size), dtype=contrib.dtype)
+                out = out.index_add(0, sorted_tokens, contrib)
+                if out.dtype != x.dtype:
+                    out = out.to(x.dtype)
             dropped = x.new_zeros((), dtype=torch.float32)
         else:
+            sorted_tokens = torch.div(order, k_eff, rounding_mode="floor")
+            sorted_weights = flat_weights.index_select(0, order)
             offsets = counts_i64.cumsum(dim=0) - counts_i64
             offsets_list = offsets.tolist()  # one host sync, not one per expert
             total_assignments = num_tokens * k_eff
@@ -540,28 +622,38 @@ class MoEFFN(nn.Module):
         if self.shared_expert is not None:
             out = out + self.shared_expert(x)
 
-        # --- diagnostics / auxiliary losses ---
-        assignments = counts.sum().clamp_min(1.0)
-        f = counts / assignments
-        mean_prob = probs.mean(dim=0)
-        p_norm = probs if self.router_type == "topk" else (probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-9))
-        entropy = -(p_norm.clamp_min(1e-9).log() * p_norm).sum(dim=-1).mean()
+        if not need_stats and not compute_aux:
+            return out, None
 
+        # --- diagnostics / auxiliary losses ---
         aux_loss = None
         z_loss = None
-        if compute_aux:
-            if self.router_load_balancing == "aux_free":
-                aux_loss = x.new_zeros((), dtype=torch.float32)
-            else:
-                aux_loss = self.router_aux_loss_coef * E_eff * (f * mean_prob).sum()
-            z_loss = self.router_z_loss_coef * torch.logsumexp(logits, dim=-1).pow(2).mean()
+        need_diff_mean_prob = compute_aux and (self.router_load_balancing != "aux_free")
+        if need_diff_mean_prob:
+            mean_prob = probs.mean(dim=0)
+            f = counts / float(max(1, total_assignments))
+            aux_loss = self.router_aux_loss_coef * E_eff * (f * mean_prob).sum()
+        elif compute_aux:
+            aux_loss = x.new_zeros((), dtype=torch.float32)
 
-        counts_log = counts if E_eff == self.num_experts else F.pad(counts, (0, self.num_experts - E_eff))
-        probs_log = mean_prob if E_eff == self.num_experts else F.pad(mean_prob, (0, self.num_experts - E_eff))
+        if compute_aux:
+            if self.router_z_loss_coef != 0.0:
+                z_loss = self.router_z_loss_coef * torch.logsumexp(logits, dim=-1).pow(2).mean()
+            else:
+                z_loss = x.new_zeros((), dtype=torch.float32)
+
+        with torch.no_grad():
+            mean_prob_det = mean_prob.detach() if need_diff_mean_prob else probs.detach().mean(dim=0)
+            p_det = probs.detach()
+            p_norm = p_det if self.router_type == "topk" else (p_det / p_det.sum(dim=-1, keepdim=True).clamp_min(1e-9))
+            entropy = -(p_norm.clamp_min(1e-9).log() * p_norm).sum(dim=-1).mean()
+            counts_log = counts.detach() if E_eff == self.num_experts else F.pad(counts.detach(), (0, self.num_experts - E_eff))
+            probs_log = mean_prob_det if E_eff == self.num_experts else F.pad(mean_prob_det, (0, self.num_experts - E_eff))
+
         stats = MoEStats(
-            counts=counts_log.detach(),
-            probs=probs_log.detach(),
-            entropy=entropy.detach(),
+            counts=counts_log,
+            probs=probs_log,
+            entropy=entropy,
             dropped=dropped.detach(),
             num_tokens=num_tokens,
             num_assignments=total_assignments,

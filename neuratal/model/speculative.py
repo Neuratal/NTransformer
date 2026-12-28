@@ -113,9 +113,10 @@ def generate_speculative(
         draft_cache = create_cache(draft_runner.config)
 
         # Prefill target and draft
-        target_next_logits = model(
+        target_next_raw = model(
             input_ids, past_key_values=target_cache, last_position_only=True
-        ).logits[:, -1, :].float()
+        ).logits[:, -1, :]
+        target_next_logits = target_next_raw.float() if do_sample else target_next_raw
 
         draft_ctx_fn = (
             (lambda: elastic_slice(model, draft_slice))
@@ -123,9 +124,10 @@ def generate_speculative(
             else contextlib.nullcontext
         )
         with draft_ctx_fn():
-            draft_next_logits = draft_runner(
+            draft_next_raw = draft_runner(
                 input_ids, past_key_values=draft_cache, last_position_only=True
-            ).logits[:, -1, :].float()
+            ).logits[:, -1, :]
+            draft_next_logits = draft_next_raw.float() if do_sample else draft_next_raw
 
         pending_token: Optional[torch.Tensor] = None  # [1, 1] token not yet in caches
         total_drafted = 0
@@ -148,23 +150,27 @@ def generate_speculative(
                 if pending_token is not None:
                     q_cur = draft_runner(
                         pending_token, past_key_values=draft_cache, last_position_only=True
-                    ).logits[:, -1, :].float()
+                    ).logits[:, -1, :]
+                    if do_sample:
+                        q_cur = q_cur.float()
                 else:
                     q_cur = draft_next_logits
 
                 draft_tokens_list: list[torch.Tensor] = []
                 draft_logits_list: list[torch.Tensor] = []
                 for j in range(gamma):
-                    draft_logits_list.append(q_cur)
-                    if not do_sample:
-                        d_tok = q_cur.argmax(dim=-1)
-                    else:
+                    if do_sample:
+                        draft_logits_list.append(q_cur)
                         d_tok = _sample_next(q_cur, temperature, top_k, top_p, None, generator, input_ids.device)
+                    else:
+                        d_tok = q_cur.argmax(dim=-1)
                     draft_tokens_list.append(d_tok)
                     if j + 1 < gamma:
                         q_cur = draft_runner(
                             d_tok.unsqueeze(1), past_key_values=draft_cache, last_position_only=True
-                        ).logits[:, -1, :].float()
+                        ).logits[:, -1, :]
+                        if do_sample:
+                            q_cur = q_cur.float()
 
             draft_tokens = torch.stack(draft_tokens_list, dim=1)  # [1, gamma]
             total_drafted += gamma
@@ -174,29 +180,45 @@ def generate_speculative(
 
             if pending_token is not None:
                 target_in = torch.cat([pending_token, draft_tokens], dim=1)  # [1, 1 + gamma]
-                verify_logits = model(target_in, past_key_values=target_cache).logits.float()
-                p_logits_list = [verify_logits[:, j, :] for j in range(gamma)]
-                bonus_logits = verify_logits[:, gamma, :]
+                verify_raw = model(target_in, past_key_values=target_cache).logits
+                if do_sample:
+                    verify_logits = verify_raw.float()
+                    p_logits_list = [verify_logits[:, j, :] for j in range(gamma)]
+                    bonus_logits = verify_logits[:, gamma, :]
+                else:
+                    verify_ids = verify_raw.argmax(dim=-1)  # [1, 1 + gamma]
+                    target_ids_gamma = verify_ids[:, :gamma]
+                    bonus_tok_greedy = verify_ids[:, gamma]
             else:
-                verify_logits = model(draft_tokens, past_key_values=target_cache).logits.float()
-                p_logits_list = [target_next_logits] + [verify_logits[:, j, :] for j in range(gamma - 1)]
-                bonus_logits = verify_logits[:, gamma - 1, :]
+                verify_raw = model(draft_tokens, past_key_values=target_cache).logits
+                if do_sample:
+                    verify_logits = verify_raw.float()
+                    p_logits_list = [target_next_logits] + [verify_logits[:, j, :] for j in range(gamma - 1)]
+                    bonus_logits = verify_logits[:, gamma - 1, :]
+                else:
+                    first_id = target_next_logits.argmax(dim=-1, keepdim=True)  # [1, 1]
+                    verify_ids = verify_raw.argmax(dim=-1)  # [1, gamma]
+                    target_ids_gamma = torch.cat([first_id, verify_ids[:, : gamma - 1]], dim=1)
+                    bonus_tok_greedy = verify_ids[:, gamma - 1]
             target_steps += 1
 
             # Verify drafted tokens
             n_accepted = 0
             corrected_tok: Optional[torch.Tensor] = None
-            for j in range(gamma):
-                d_tok = draft_tokens_list[j]
-                p_l = p_logits_list[j]
-                if not do_sample:
-                    t_tok = p_l.argmax(dim=-1)
-                    if int(t_tok.item()) == int(d_tok.item()):
+            if not do_sample:
+                # Single GPU->CPU sync for all gamma comparisons instead of gamma separate syncs
+                t_list = target_ids_gamma[0].tolist()
+                d_list = draft_tokens[0].tolist()
+                for j in range(gamma):
+                    if t_list[j] == d_list[j]:
                         n_accepted += 1
                     else:
-                        corrected_tok = t_tok
+                        corrected_tok = target_ids_gamma[:, j]
                         break
-                else:
+            else:
+                for j in range(gamma):
+                    d_tok = draft_tokens_list[j]
+                    p_l = p_logits_list[j]
                     p_prob = _probs_from_logits(p_l, temperature=temperature, top_k=top_k, top_p=top_p)
                     q_prob = _probs_from_logits(draft_logits_list[j], temperature=temperature, top_k=top_k, top_p=top_p)
                     d_id = int(d_tok.item())
@@ -217,20 +239,29 @@ def generate_speculative(
 
             # Emit accepted tokens (checking EOS)
             hit_eos = False
-            for j in range(n_accepted):
-                tok = draft_tokens_list[j]
-                generated[:, cur_len] = tok
-                cur_len += 1
-                if eos_token_id is not None and int(tok.item()) == eos_token_id:
-                    hit_eos = True
-                    break
+            if n_accepted > 0:
+                if not do_sample:
+                    for j in range(n_accepted):
+                        generated[:, cur_len] = draft_tokens[:, j]
+                        cur_len += 1
+                        if eos_token_id is not None and d_list[j] == eos_token_id:
+                            hit_eos = True
+                            break
+                else:
+                    for j in range(n_accepted):
+                        tok = draft_tokens_list[j]
+                        generated[:, cur_len] = tok
+                        cur_len += 1
+                        if eos_token_id is not None and int(tok.item()) == eos_token_id:
+                            hit_eos = True
+                            break
             if hit_eos or cur_len >= max_total:
                 break
 
             if n_accepted == gamma:
                 # All gamma tokens accepted -> sample/argmax bonus token!
                 if not do_sample:
-                    bonus_tok = bonus_logits.argmax(dim=-1)
+                    bonus_tok = bonus_tok_greedy
                 else:
                     bonus_tok = _sample_next(bonus_logits, temperature, top_k, top_p, None, generator, input_ids.device)
                 generated[:, cur_len] = bonus_tok

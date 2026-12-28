@@ -14,6 +14,11 @@ import torch
 
 from neuratal.kernels.gdn_chunk import can_use_triton_gdn_decode, triton_gdn_decode_step
 from neuratal.kernels.kv_decode import can_use_triton_kv_decode, triton_decode_attention, triton_kv_cache_write
+from neuratal.kernels.qkv_prep import (
+    can_use_triton_qkv_prep,
+    triton_qkv_decode_kv_write,
+    triton_qkv_prep,
+)
 from neuratal.kernels.rmsnorm import triton_fused_add_rmsnorm
 from neuratal.model.attention import GQAAttention
 from neuratal.model.cache import create_cache
@@ -31,12 +36,21 @@ class GraphDecodeError(RuntimeError):
 class GraphDecodeSession:
     """Capture and replay the single-token decode step for one generation."""
 
-    def __init__(self, model: NeuratalModel, prompt_ids: torch.Tensor, max_new_tokens: int):
+    def __init__(
+        self,
+        model: NeuratalModel,
+        prompt_ids: torch.Tensor,
+        max_new_tokens: int,
+        *,
+        greedy: bool = False,
+    ):
         cfg = model.config
         if not torch.cuda.is_available() or prompt_ids.device.type != "cuda":
             raise GraphDecodeError("CUDA graphs require a CUDA device (eager path remains the default)")
         if cfg.attention_type not in ("gqa", "gated_delta", "hybrid"):
             raise GraphDecodeError(f"unsupported attention_type for graph decode: {cfg.attention_type!r}")
+        if getattr(cfg, "use_canon_layers", False):
+            raise GraphDecodeError("graph decode does not yet support use_canon_layers=True (use eager decode)")
         if prompt_ids.dim() != 2 or prompt_ids.size(0) != 1:
             raise GraphDecodeError(f"static graph decode requires batch size 1, got shape {tuple(prompt_ids.shape)}")
         if prompt_ids.dtype not in (torch.int32, torch.int64):
@@ -74,8 +88,10 @@ class GraphDecodeSession:
         self._static_ids = torch.zeros(1, 1, dtype=torch.long, device=self.device)
         self._static_pos = torch.zeros(1, dtype=torch.long, device=self.device)
         self._static_logits = torch.zeros(1, cfg.vocab_size, dtype=torch.float32, device=self.device)
+        self._greedy = bool(greedy)
+        self._static_next_tok = torch.zeros(1, dtype=torch.long, device=self.device) if self._greedy else None
 
-        num_splits = 1 if window <= 128 else (4 if window <= 512 else 8)
+        num_splits = 1 if window <= 1024 else (4 if window <= 2048 else 8)
         self._num_splits = num_splits
         if has_gqa and num_splits > 1:
             self._attn_scratch = (
@@ -122,8 +138,7 @@ class GraphDecodeSession:
 
             for idx, layer in enumerate(active_layers):
                 if layer.mhc_attn is not None:
-                    attn_in, h_post_a, h_res_a = layer.mhc_attn.pre(hidden)
-                    h = layer.attention_norm(attn_in)
+                    h, h_post_a, h_res_a = layer.mhc_attn.pre_norm(hidden, layer.attention_norm)
                 elif pending_delta is not None:
                     h, hidden = triton_fused_add_rmsnorm(
                         pending_delta, hidden, layer.attention_norm.weight, layer.attention_norm.eps
@@ -134,39 +149,59 @@ class GraphDecodeSession:
                 attn = layer.attn
                 if isinstance(attn, GQAAttention):
                     qkv = attn.qkv_proj(h)
-                    q, k, v = torch.split(
-                        qkv,
-                        [attn.num_heads * attn.head_dim,
-                         attn.num_kv_heads * attn.head_dim,
-                         attn.num_kv_heads * attn.head_dim],
-                        dim=-1,
-                    )
-                    q = q.reshape(1, 1, attn.num_heads, attn.head_dim).transpose(1, 2)
-                    k = k.reshape(1, 1, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
-                    v = v.reshape(1, 1, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
-                    if getattr(attn, "q_norm", None) is not None:
-                        q = attn.q_norm(q)
-                        k = attn.k_norm(k)
-
-                    if use_vres and idx == first_gqa_idx:
-                        v0 = v
-                    elif getattr(attn, "use_value_residual", False) and v0 is not None:
-                        g = torch.sigmoid(attn.v_res_logit).view(1, -1, 1, 1).to(v.dtype)
-                        v = (1.0 - g) * v + g * v0
-
                     if cos_sin is not None:
                         cos, sin = cos_sin
                     else:
                         cos, sin = attn.rope._slice(self._static_pos)
-                    q, k = attn.rope.apply_rotary_pos_emb(q, k, cos, sin)
-
+                    layer_v_res = bool(getattr(attn, "use_value_residual", False) and v0 is not None)
                     k_buf, v_buf, k_scales, v_scales = self.cache.get_decode_buffers(layer.layer_idx)
-                    triton_kv_cache_write(
-                        k, v, k_buf, v_buf,
-                        pos_tensor=self._static_pos,
-                        k_scales=k_scales,
-                        v_scales=v_scales,
-                    )
+                    if can_use_triton_qkv_prep(qkv, cos, attn.head_dim, attn.rope.rotary_dim):
+                        want_v0 = bool(use_vres and idx == first_gqa_idx)
+                        q, v0_new = triton_qkv_decode_kv_write(
+                            qkv, cos, sin, k_buf, v_buf,
+                            num_heads=attn.num_heads,
+                            num_kv_heads=attn.num_kv_heads,
+                            head_dim=attn.head_dim,
+                            rotary_dim=attn.rope.rotary_dim,
+                            pos_tensor=self._static_pos,
+                            k_scales=k_scales,
+                            v_scales=v_scales,
+                            q_norm_w=attn.q_norm.weight if getattr(attn, "q_norm", None) is not None else None,
+                            k_norm_w=attn.k_norm.weight if getattr(attn, "k_norm", None) is not None else None,
+                            rms_eps=attn.q_norm.eps if getattr(attn, "q_norm", None) is not None else 1e-5,
+                            v0=v0 if layer_v_res else None,
+                            v_res_logit=attn.v_res_logit if layer_v_res else None,
+                            return_v0=want_v0,
+                        )
+                        if want_v0:
+                            v0 = v0_new
+                    else:
+                        q, k, v = torch.split(
+                            qkv,
+                            [attn.num_heads * attn.head_dim,
+                             attn.num_kv_heads * attn.head_dim,
+                             attn.num_kv_heads * attn.head_dim],
+                            dim=-1,
+                        )
+                        q = q.reshape(1, 1, attn.num_heads, attn.head_dim).transpose(1, 2)
+                        k = k.reshape(1, 1, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
+                        v = v.reshape(1, 1, attn.num_kv_heads, attn.head_dim).transpose(1, 2)
+                        if getattr(attn, "q_norm", None) is not None:
+                            q = attn.q_norm(q)
+                            k = attn.k_norm(k)
+
+                        if use_vres and idx == first_gqa_idx:
+                            v0 = v
+                        elif layer_v_res:
+                            g = torch.sigmoid(attn.v_res_logit).view(1, -1, 1, 1).to(v.dtype)
+                            v = (1.0 - g) * v + g * v0
+                        q, k = attn.rope.apply_rotary_pos_emb(q, k, cos, sin)
+                        triton_kv_cache_write(
+                            k, v, k_buf, v_buf,
+                            pos_tensor=self._static_pos,
+                            k_scales=k_scales,
+                            v_scales=v_scales,
+                        )
                     attn_out = triton_decode_attention(
                         q, k_buf, v_buf,
                         scaling=attn.scaling,
@@ -179,6 +214,8 @@ class GraphDecodeSession:
                         num_splits=self._num_splits,
                     )
                     attn_out = attn_out.transpose(1, 2).reshape(1, 1, attn.num_heads * attn.head_dim)
+                    if getattr(attn, "gate_proj", None) is not None:
+                        attn_out = attn._apply_output_gate(attn_out, h)
                     attn_proj = attn.o_proj(attn_out)
                 else:
                     # GatedDeltaNetAttention single-token fused decode
@@ -200,8 +237,7 @@ class GraphDecodeSession:
 
                 if layer.mhc_attn is not None:
                     hidden = layer.mhc_attn.post(hidden, attn_proj, h_post_a, h_res_a)
-                    mlp_in, h_post_m, h_res_m = layer.mhc_mlp.pre(hidden)
-                    h2 = layer.mlp_norm(mlp_in)
+                    h2, h_post_m, h_res_m = layer.mhc_mlp.pre_norm(hidden, layer.mlp_norm)
                     mlp_out = layer.mlp.forward_decode_1tok(h2) if layer.is_moe else layer.mlp(h2)
                     hidden = layer.mhc_mlp.post(hidden, mlp_out, h_post_m, h_res_m)
                 else:
@@ -218,8 +254,11 @@ class GraphDecodeSession:
                 )
             else:
                 hidden = model.final_norm(hidden)
-            logits = model.output_projection(hidden, model.embed_tokens.embedding_weight)
-            self._static_logits.copy_(logits[:, -1, :])
+            model.output_projection.project_1tok_into(
+                hidden, model.embed_tokens.embedding_weight, self._static_logits
+            )
+            if self._greedy:
+                torch.argmax(self._static_logits, dim=-1, out=self._static_next_tok)
 
         self._body = body
 
@@ -236,7 +275,7 @@ class GraphDecodeSession:
         scratch.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(scratch):
             with torch.inference_mode():
-                for _ in range(3):
+                for _ in range(2):
                     self._body()
         torch.cuda.current_stream().wait_stream(scratch)
 
@@ -274,6 +313,15 @@ class GraphDecodeSession:
             self._graph.replay()
         self.length += 1
         return self._static_logits
+
+    def step_greedy(self, token_tensor: torch.Tensor) -> torch.Tensor:
+        """Replay graph with fused in-graph argmax, returning next token id tensor [1]."""
+        self._static_ids.view(-1).copy_(token_tensor.view(-1))
+        self._static_pos.fill_(self.length)
+        with torch.inference_mode():
+            self._graph.replay()
+        self.length += 1
+        return self._static_next_tok
 
     def close(self) -> None:
         self._graph = None

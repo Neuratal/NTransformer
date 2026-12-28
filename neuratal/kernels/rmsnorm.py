@@ -72,33 +72,53 @@ if _HAS_TRITON:
 
     @triton.jit
     def _rmsnorm_bwd_kernel(
-        DY_ptr, X_ptr, W_ptr, RSTD_ptr, DX_ptr, PARTIAL_DW_ptr,
-        stride_dy_row, stride_x_row, stride_dx_row,
+        DY_ptr, X_ptr, W_ptr, RSTD_ptr, GH_ptr, DX_ptr, PARTIAL_DW_ptr,
+        stride_dy_row, stride_x_row, stride_gh_row, stride_dx_row,
         N, D,
         GROUP_SIZE: tl.constexpr,
         COMPUTE_DW: tl.constexpr,
+        HAS_GRAD_H: tl.constexpr,
+        EVEN_D: tl.constexpr,
         BLOCK_D: tl.constexpr,
     ):
         pid = tl.program_id(0)
         cols = tl.arange(0, BLOCK_D)
         mask = cols < D
-        w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        if EVEN_D:
+            w = tl.load(W_ptr + cols).to(tl.float32)
+        else:
+            w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
         dw_acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
         for row in range(pid, N, GROUP_SIZE):
-            dy = tl.load(DY_ptr + row * stride_dy_row + cols, mask=mask, other=0.0).to(tl.float32)
-            x = tl.load(X_ptr + row * stride_x_row + cols, mask=mask, other=0.0).to(tl.float32)
+            if EVEN_D:
+                dy = tl.load(DY_ptr + row * stride_dy_row + cols).to(tl.float32)
+                x = tl.load(X_ptr + row * stride_x_row + cols).to(tl.float32)
+            else:
+                dy = tl.load(DY_ptr + row * stride_dy_row + cols, mask=mask, other=0.0).to(tl.float32)
+                x = tl.load(X_ptr + row * stride_x_row + cols, mask=mask, other=0.0).to(tl.float32)
             rstd = tl.load(RSTD_ptr + row)
             x_hat = x * rstd
             wdy = dy * w
             c1 = tl.sum(wdy * x_hat, axis=0) / D
             dx = (wdy - x_hat * c1) * rstd
-            tl.store(DX_ptr + row * stride_dx_row + cols, dx, mask=mask)
+            if HAS_GRAD_H:
+                if EVEN_D:
+                    dx += tl.load(GH_ptr + row * stride_gh_row + cols).to(tl.float32)
+                else:
+                    dx += tl.load(GH_ptr + row * stride_gh_row + cols, mask=mask, other=0.0).to(tl.float32)
+            if EVEN_D:
+                tl.store(DX_ptr + row * stride_dx_row + cols, dx)
+            else:
+                tl.store(DX_ptr + row * stride_dx_row + cols, dx, mask=mask)
             if COMPUTE_DW:
                 dw_acc += dy * x_hat
 
         if COMPUTE_DW:
-            tl.store(PARTIAL_DW_ptr + pid * D + cols, dw_acc, mask=mask)
+            if EVEN_D:
+                tl.store(PARTIAL_DW_ptr + pid * D + cols, dw_acc)
+            else:
+                tl.store(PARTIAL_DW_ptr + pid * D + cols, dw_acc, mask=mask)
 
 
 class _TritonRMSNormFn(torch.autograd.Function):
@@ -135,20 +155,22 @@ class _TritonRMSNormFn(torch.autograd.Function):
         dx = torch.empty_like(x_2d)
         compute_dw = ctx.needs_input_grad[1]
         if N > 0:
-            group_size = min(N, 256)
             BLOCK_D = triton.next_power_of_2(D)
-            num_warps = 4 if BLOCK_D <= 1024 else (8 if BLOCK_D <= 4096 else 16)
+            group_size = min(N, 128 if D >= 640 else 256)
+            num_warps = 2 if BLOCK_D <= 512 else (4 if BLOCK_D <= 1024 else (8 if BLOCK_D <= 4096 else 16))
             partial_dw = (
                 torch.empty((group_size, D), device=x_2d.device, dtype=torch.float32)
                 if compute_dw
                 else x_2d.new_empty((1,), dtype=torch.float32)
             )
             _rmsnorm_bwd_kernel[(group_size,)](
-                dy_2d, x_2d, weight, rstd, dx, partial_dw,
-                dy_2d.stride(0), x_2d.stride(0), dx.stride(0),
+                dy_2d, x_2d, weight, rstd, dy_2d, dx, partial_dw,
+                dy_2d.stride(0), x_2d.stride(0), dy_2d.stride(0), dx.stride(0),
                 N, D,
                 GROUP_SIZE=group_size,
                 COMPUTE_DW=compute_dw,
+                HAS_GRAD_H=False,
+                EVEN_D=(D == BLOCK_D),
                 BLOCK_D=BLOCK_D,
                 num_warps=num_warps,
             )
@@ -191,21 +213,28 @@ class _TritonFusedAddRMSNormFn(torch.autograd.Function):
         dy_2d = grad_y.contiguous().view(-1, D)
         dx = torch.empty_like(h_2d)
         compute_dw = ctx.needs_input_grad[2]
+        has_grad_h = grad_h is not None
+        if has_grad_h:
+            gh_2d = grad_h.reshape(-1, D) if grad_h.is_contiguous() else grad_h.contiguous().view(-1, D)
+        else:
+            gh_2d = dy_2d
         if N > 0:
-            group_size = min(N, 256)
             BLOCK_D = triton.next_power_of_2(D)
-            num_warps = 4 if BLOCK_D <= 1024 else (8 if BLOCK_D <= 4096 else 16)
+            group_size = min(N, 128 if D >= 640 else 256)
+            num_warps = 2 if BLOCK_D <= 512 else (4 if BLOCK_D <= 1024 else (8 if BLOCK_D <= 4096 else 16))
             partial_dw = (
                 torch.empty((group_size, D), device=h_2d.device, dtype=torch.float32)
                 if compute_dw
                 else h_2d.new_empty((1,), dtype=torch.float32)
             )
             _rmsnorm_bwd_kernel[(group_size,)](
-                dy_2d, h_2d, weight, rstd, dx, partial_dw,
-                dy_2d.stride(0), h_2d.stride(0), dx.stride(0),
+                dy_2d, h_2d, weight, rstd, gh_2d, dx, partial_dw,
+                dy_2d.stride(0), h_2d.stride(0), gh_2d.stride(0), dx.stride(0),
                 N, D,
                 GROUP_SIZE=group_size,
                 COMPUTE_DW=compute_dw,
+                HAS_GRAD_H=has_grad_h,
+                EVEN_D=(D == BLOCK_D),
                 BLOCK_D=BLOCK_D,
                 num_warps=num_warps,
             )
@@ -213,8 +242,6 @@ class _TritonFusedAddRMSNormFn(torch.autograd.Function):
         else:
             dw = torch.zeros_like(weight) if compute_dw else None
         dh = dx.view(ctx.orig_shape)
-        if grad_h is not None:
-            dh = dh + grad_h
         return (
             dh if ctx.needs_input_grad[0] else None,
             dh if ctx.needs_input_grad[1] else None,

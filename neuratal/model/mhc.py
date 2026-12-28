@@ -14,7 +14,13 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from neuratal.kernels.mhc_fused import triton_mhc_post, triton_mhc_pre
+from neuratal.kernels.mhc_fused import (
+    triton_mhc_coeffs,
+    triton_mhc_post,
+    triton_mhc_pre,
+    triton_mhc_pre_rmsnorm,
+    triton_mhc_summary_norm,
+)
 from neuratal.kernels.sinkhorn import triton_sinkhorn_knopp
 from neuratal.model.normalization import RMSNorm
 
@@ -57,9 +63,15 @@ class MHCSublayer(nn.Module):
     def _compute_coeffs(self, streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # streams: [B, T, n, D]
         n = self.num_streams
-        summary = self.summary_norm(streams.mean(dim=-2))  # [B, T, D]
-        raw = self.proj(summary).float()
-        pre_raw, post_raw, res_raw = torch.split(raw, [n, n, n * n], dim=-1)
+        summary = triton_mhc_summary_norm(streams, self.summary_norm.weight, self.summary_norm.eps)
+        if summary is None:
+            summary = self.summary_norm(streams.mean(dim=-2))  # [B, T, D]
+        raw = self.proj(summary)
+        fused_c = triton_mhc_coeffs(raw, self.b_pre, self.b_post, self.b_res, n, self.sinkhorn_iters)
+        if fused_c is not None:
+            return fused_c
+        raw_f = raw.float()
+        pre_raw, post_raw, res_raw = torch.split(raw_f, [n, n, n * n], dim=-1)
 
         h_pre = torch.softmax(pre_raw + self.b_pre.float(), dim=-1)          # [B, T, n], sum=1
         h_post = 2.0 * torch.sigmoid(post_raw + self.b_post.float())         # [B, T, n], ~1 at init
@@ -75,6 +87,19 @@ class MHCSublayer(nn.Module):
             return fused, h_post, h_res
         sub_in = torch.matmul(h_pre.to(streams.dtype).unsqueeze(-2), streams).squeeze(-2)
         return sub_in, h_post, h_res
+
+    def pre_norm(
+        self, streams: torch.Tensor, norm: RMSNorm
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fused ``norm(pre(streams))`` returning ``(normed_sub_in, h_post, h_res)``."""
+        h_pre, h_post, h_res = self._compute_coeffs(streams)
+        fused = triton_mhc_pre_rmsnorm(streams, h_pre, norm.weight, norm.eps)
+        if fused is not None:
+            return fused, h_post, h_res
+        sub_in = triton_mhc_pre(streams, h_pre)
+        if sub_in is None:
+            sub_in = torch.matmul(h_pre.to(streams.dtype).unsqueeze(-2), streams).squeeze(-2)
+        return norm(sub_in), h_post, h_res
 
     def post(
         self,

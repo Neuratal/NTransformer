@@ -36,7 +36,13 @@ import torch.nn.functional as F
 from torch import nn
 
 from neuratal.config import NeuratalConfig
+from neuratal.kernels.canon import CanonLayer
 from neuratal.kernels.kv_decode import can_use_triton_kv_decode, triton_decode_attention
+from neuratal.kernels.qkv_prep import (
+    can_use_triton_qkv_prep,
+    triton_qkv_decode_kv_write,
+    triton_qkv_prep,
+)
 from neuratal.model.normalization import RMSNorm
 from neuratal.model.positional import RotaryEmbedding
 
@@ -152,6 +158,23 @@ class GQAAttention(nn.Module):
         self.qkv_proj = nn.Linear(self.hidden_size, qkv_out, bias=False)
         self.o_proj = nn.Linear(self.num_heads * self.head_dim, self.hidden_size, bias=False)
 
+        # Qwen G1 Gated Attention (NeurIPS 2025 Best Paper): query-dependent sigmoid
+        # gate applied post-SDPA before o_proj. Standard init_std gives sigmoid(0) ~= 0.5.
+        self.gated_attention_mode = config.gated_attention
+        if self.gated_attention_mode == "headwise":
+            self.gate_proj = nn.Linear(self.hidden_size, self.num_heads, bias=False)
+        elif self.gated_attention_mode == "elementwise":
+            self.gate_proj = nn.Linear(self.hidden_size, self.num_heads * self.head_dim, bias=False)
+        else:
+            self.gate_proj = None
+
+        # Allen-Zhu Canon-B: residual causal depthwise conv on fused QKV projection.
+        self.canon_b = (
+            CanonLayer(qkv_out, kernel_size=config.canon_kernel_size)
+            if config.use_canon_layers
+            else None
+        )
+
         self.q_norm = (
             RMSNorm(self.head_dim, eps=config.rms_norm_eps) if config.qk_norm else None
         )
@@ -193,27 +216,113 @@ class GQAAttention(nn.Module):
         batch_size, q_len, _ = hidden_states.shape
 
         qkv = self.qkv_proj(hidden_states)
-        q, k, v = torch.split(
-            qkv, [self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim,
-                  self.num_kv_heads * self.head_dim], dim=-1)
-        q = q.reshape(batch_size, q_len, self.num_heads, self.head_dim).transpose(1, 2)
-        k = k.reshape(batch_size, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
-        v = v.reshape(batch_size, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+        if self.canon_b is not None:
+            ck = (layer_idx, "canon_b") if (past_key_values is not None and layer_idx is not None) else None
+            qkv = self.canon_b(qkv, past_key_values=past_key_values, cache_key=ck)
+        use_v_res = bool(self.use_value_residual and v0 is not None)
 
-        if self.q_norm is not None:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
+        # Ultra-fast single-token decode path: fuse QKV unpack + QK-norm + RoPE + v_res + direct KV-cache write!
+        if (
+            q_len == 1
+            and past_key_values is not None
+            and not self.training
+            and not torch.is_grad_enabled()
+            and self.attention_implementation == "sdpa"
+            and hasattr(past_key_values, "prepare_write_1tok")
+            and qkv.is_cuda
+            and (rotary_cos_sin is not None or type(self.rope) is RotaryEmbedding)
+            and not (return_v0 and use_v_res)
+        ):
+            if layer_idx is None:
+                raise ValueError("layer_idx is required when past_key_values is provided")
+            cos, sin = rotary_cos_sin if rotary_cos_sin is not None else self.rope._slice(positions)
+            if (
+                can_use_triton_qkv_prep(qkv, cos, self.head_dim, self.rope.rotary_dim)
+                and self.head_dim <= 256
+                and qkv.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            ):
+                start_pos, kv_len, k_buf, v_buf, k_scales, v_scales = past_key_values.prepare_write_1tok(
+                    layer_idx, batch_size, qkv.device, qkv.dtype
+                )
+                q, v0_out = triton_qkv_decode_kv_write(
+                    qkv, cos, sin, k_buf, v_buf,
+                    num_heads=self.num_heads,
+                    num_kv_heads=self.num_kv_heads,
+                    head_dim=self.head_dim,
+                    rotary_dim=self.rope.rotary_dim,
+                    start_pos=start_pos,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                    q_norm_w=self.q_norm.weight if self.q_norm is not None else None,
+                    k_norm_w=self.k_norm.weight if self.k_norm is not None else None,
+                    rms_eps=self.q_norm.eps if self.q_norm is not None else 1e-5,
+                    v0=v0 if use_v_res else None,
+                    v_res_logit=self.v_res_logit if use_v_res else None,
+                    return_v0=return_v0,
+                )
+                attn_output = triton_decode_attention(
+                    q, k_buf, v_buf,
+                    scaling=self.scaling,
+                    kv_len=kv_len,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                    softcap=self.attn_logit_softcap,
+                )
+                attn_output = attn_output.transpose(1, 2).reshape(batch_size, 1, self.num_heads * self.head_dim)
+                if self.gate_proj is not None:
+                    attn_output = self._apply_output_gate(attn_output, hidden_states)
+                out = self.o_proj(attn_output)
+                if return_v0:
+                    return out, v0_out
+                return out
 
-        v0_out = v if return_v0 else None
-        if self.use_value_residual and v0 is not None:
-            g = torch.sigmoid(self.v_res_logit).view(1, -1, 1, 1).to(v.dtype)
-            v = (1.0 - g) * v + g * v0
+        can_fuse_qkv = (
+            qkv.is_cuda
+            and (rotary_cos_sin is not None or type(self.rope) is RotaryEmbedding)
+            and not (return_v0 and use_v_res)
+        )
+        if can_fuse_qkv:
+            cos, sin = rotary_cos_sin if rotary_cos_sin is not None else self.rope._slice(positions)
+            can_fuse_qkv = can_use_triton_qkv_prep(qkv, cos, self.head_dim, self.rope.rotary_dim)
 
-        if rotary_cos_sin is not None:
-            cos, sin = rotary_cos_sin
-            q, k = self.rope.apply_rotary_pos_emb(q, k, cos, sin)
+        if can_fuse_qkv:
+            q, k, v = triton_qkv_prep(
+                qkv,
+                cos,
+                sin,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                rotary_dim=self.rope.rotary_dim,
+                q_norm_w=self.q_norm.weight if self.q_norm is not None else None,
+                k_norm_w=self.k_norm.weight if self.k_norm is not None else None,
+                rms_eps=self.q_norm.eps if self.q_norm is not None else 1e-5,
+                v0=v0 if use_v_res else None,
+                v_res_logit=self.v_res_logit if use_v_res else None,
+            )
+            v0_out = v if return_v0 else None
         else:
-            q, k = self.rope(q, k, positions)
+            q, k, v = torch.split(
+                qkv, [self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim,
+                      self.num_kv_heads * self.head_dim], dim=-1)
+            q = q.reshape(batch_size, q_len, self.num_heads, self.head_dim).transpose(1, 2)
+            k = k.reshape(batch_size, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+            v = v.reshape(batch_size, q_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
+            if self.q_norm is not None:
+                q = self.q_norm(q)
+                k = self.k_norm(k)
+
+            v0_out = v if return_v0 else None
+            if use_v_res:
+                g = torch.sigmoid(self.v_res_logit).view(1, -1, 1, 1).to(v.dtype)
+                v = (1.0 - g) * v + g * v0
+
+            if rotary_cos_sin is not None:
+                cos, sin = rotary_cos_sin
+                q, k = self.rope.apply_rotary_pos_emb(q, k, cos, sin)
+            else:
+                q, k = self.rope(q, k, positions)
 
         if past_key_values is not None:
             if layer_idx is None:
@@ -244,10 +353,21 @@ class GQAAttention(nn.Module):
             attn_output = self._core_attention(q, k, v, kv_len)
 
         attn_output = attn_output.transpose(1, 2).reshape(batch_size, q_len, self.num_heads * self.head_dim)
+        if self.gate_proj is not None:
+            attn_output = self._apply_output_gate(attn_output, hidden_states)
         out = self.o_proj(attn_output)
         if return_v0:
             return out, v0_out
         return out
+
+    def _apply_output_gate(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        g = torch.sigmoid(self.gate_proj(hidden_states)).to(attn_output.dtype)
+        if self.gated_attention_mode == "headwise":
+            b, t, _ = attn_output.shape
+            return (attn_output.view(b, t, self.num_heads, self.head_dim) * g.unsqueeze(-1)).reshape(
+                b, t, self.num_heads * self.head_dim
+            )
+        return attn_output * g
 
     # ------------------------------------------------------------------
     def _core_attention(self, q, k, v, kv_len: int) -> torch.Tensor:

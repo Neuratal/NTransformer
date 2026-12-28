@@ -8,15 +8,20 @@ Architecture
   (three specialized Triton Tensor-Core kernels: Split-V online-logsumexp forward,
   Split-V ``d_x`` backward, and V-parallel single-write ``d_E`` backward).
   - NEVER materializes ``[N, V]`` or ``[chunk, V]`` logits in HBM (peak workspace
-    drops from ~267–331 MiB to < 6 MiB even for ``V = 262,144``).
+    drops from ~267–331 MiB to < 8 MiB even for ``V = 262,144``).
   - Eliminates repeated FP32 ``grad_emb.add_()`` passes across chunks (writes
     ``d_E`` exactly once with zero atomics).
   - Splits the sparse ``-1_{v == target}`` term out of the inner vocab loops into
     an exact ``O(N * F)`` update, avoiding ``O(N * V)`` branch/compare overhead.
+  - Uses per-kernel optimal tiling, unmasked interior loops (``EVEN_K``), and
+    folded ``eff_lse2`` (eliminating per-element row-scale loads/multiplies on
+    the standard ``z_loss == 0`` hot path).
   - Supports ``z_loss_coef``, ``final_logit_softcap``, ``ignore_index``, and
     ``fp16`` probability scaling to prevent subnormal underflow at large ``V``.
-* **Fallback CUDA path (``float32`` exact IEEE mode or ``F > 128``):** Chunked
-  online-softmax in-place Triton CE kernel preserving bit-tight fp32 precision.
+* **Fallback CUDA path (``float32`` exact IEEE mode or ``F > 128``):** Adaptive
+  memory-budgeted chunked online-softmax in-place Triton CE with cuBLAS ``addmm_``
+  epilogue accumulation for BF16 full-width embeddings (eliminates FP32
+  ``grad_emb_unit.add_()`` HBM thrashing on full-width Dense models).
 """
 
 from __future__ import annotations
@@ -63,35 +68,70 @@ if _HAS_TRITON:
         BV: tl.constexpr,
         BK: tl.constexpr,
         SPLIT_V: tl.constexpr,
+        EVEN_K: tl.constexpr,
     ):
         pid_s = tl.program_id(0)
         pid_m = tl.program_id(1)
         offs_m = pid_m * BM + tl.arange(0, BM)
         mask_m = offs_m < N
         offs_k = tl.arange(0, BK)
-        mask_k = offs_k < F_dim
 
         v_per_split = tl.cdiv(V, SPLIT_V)
         v_start = pid_s * v_per_split
         v_end = tl.minimum(v_start + v_per_split, V)
 
-        x_tile = tl.load(
-            X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf,
-            mask=mask_m[:, None] & mask_k[None, :],
-            other=0.0,
-        )
+        if EVEN_K:
+            x_tile = tl.load(
+                X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf,
+                mask=mask_m[:, None],
+                other=0.0,
+            )
+        else:
+            mask_k = offs_k < F_dim
+            x_tile = tl.load(
+                X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf,
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            )
 
         m_i = tl.full((BM,), -float("inf"), dtype=tl.float32)
         d_i = tl.zeros((BM,), dtype=tl.float32)
 
-        for v in range(v_start, v_end, BV):
+        v_full_end = v_start + ((v_end - v_start) // BV) * BV
+        for v in range(v_start, v_full_end, BV):
             offs_v = v + tl.arange(0, BV)
+            if EVEN_K:
+                e_tile = tl.load(E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef)
+            else:
+                e_tile = tl.load(
+                    E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
+                    mask=offs_k[None, :] < F_dim,
+                    other=0.0,
+                )
+            z = tl.dot(x_tile, tl.trans(e_tile), out_dtype=tl.float32)
+            if HAS_SOFTCAP:
+                z = softcap * (2.0 * tl.sigmoid(2.0 * (z / softcap)) - 1.0)
+            z2 = z * 1.4426950408889634
+            m_tile = tl.max(z2, axis=1)
+            m_new = tl.maximum(m_i, m_tile)
+            d_i = d_i * tl.math.exp2(m_i - m_new) + tl.sum(tl.math.exp2(z2 - m_new[:, None]), axis=1)
+            m_i = m_new
+
+        if v_full_end < v_end:
+            offs_v = v_full_end + tl.arange(0, BV)
             mask_v = offs_v < v_end
-            e_tile = tl.load(
-                E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
-                mask=mask_v[:, None] & mask_k[None, :],
-                other=0.0,
-            )
+            if EVEN_K:
+                e_tile = tl.load(
+                    E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
+                    mask=mask_v[:, None],
+                    other=0.0,
+                )
+            else:
+                e_tile = tl.load(
+                    E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
+                    mask=mask_v[:, None] & (offs_k[None, :] < F_dim),
+                    other=0.0,
+                )
             z = tl.dot(x_tile, tl.trans(e_tile), out_dtype=tl.float32)
             if HAS_SOFTCAP:
                 z = softcap * (2.0 * tl.sigmoid(2.0 * (z / softcap)) - 1.0)
@@ -111,6 +151,7 @@ if _HAS_TRITON:
         E_ptr,
         LSE2_ptr,
         ROW_SCALE_ptr,
+        GO_ptr,
         DX_PART_ptr,
         N,
         V,
@@ -126,57 +167,113 @@ if _HAS_TRITON:
         prob_scale,
         inv_prob_scale,
         HAS_SOFTCAP: tl.constexpr,
+        HAS_Z_LOSS: tl.constexpr,
         BM: tl.constexpr,
         BV: tl.constexpr,
         BK: tl.constexpr,
         SPLIT_V: tl.constexpr,
+        EVEN_K: tl.constexpr,
     ):
         pid_s = tl.program_id(0)
         pid_m = tl.program_id(1)
         offs_m = pid_m * BM + tl.arange(0, BM)
         mask_m = offs_m < N
         offs_k = tl.arange(0, BK)
-        mask_k = offs_k < F_dim
 
         v_per_split = tl.cdiv(V, SPLIT_V)
         v_start = pid_s * v_per_split
         v_end = tl.minimum(v_start + v_per_split, V)
 
-        x_tile = tl.load(
-            X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf,
-            mask=mask_m[:, None] & mask_k[None, :],
-            other=0.0,
-        )
-        lse2_m = tl.load(LSE2_ptr + offs_m, mask=mask_m, other=0.0)
-        rscale_m = tl.load(ROW_SCALE_ptr + offs_m, mask=mask_m, other=0.0) * prob_scale
-
-        dx_acc = tl.zeros((BM, BK), dtype=tl.float32)
-        for v in range(v_start, v_end, BV):
-            offs_v = v + tl.arange(0, BV)
-            mask_v = offs_v < v_end
-            e_tile = tl.load(
-                E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
-                mask=mask_v[:, None] & mask_k[None, :],
+        if EVEN_K:
+            x_tile = tl.load(
+                X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf,
+                mask=mask_m[:, None],
                 other=0.0,
             )
+        else:
+            x_tile = tl.load(
+                X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf,
+                mask=mask_m[:, None] & (offs_k[None, :] < F_dim),
+                other=0.0,
+            )
+
+        lse2_m = tl.load(LSE2_ptr + offs_m, mask=mask_m, other=1e9)
+        if HAS_Z_LOSS:
+            rscale_m = tl.load(ROW_SCALE_ptr + offs_m, mask=mask_m, other=0.0) * prob_scale
+
+        dx_acc = tl.zeros((BM, BK), dtype=tl.float32)
+        v_full_end = v_start + ((v_end - v_start) // BV) * BV
+        for v in range(v_start, v_full_end, BV):
+            offs_v = v + tl.arange(0, BV)
+            if EVEN_K:
+                e_tile = tl.load(E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef)
+            else:
+                e_tile = tl.load(
+                    E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
+                    mask=offs_k[None, :] < F_dim,
+                    other=0.0,
+                )
             z = tl.dot(x_tile, tl.trans(e_tile), out_dtype=tl.float32)
             if HAS_SOFTCAP:
                 th = 2.0 * tl.sigmoid(2.0 * (z / softcap)) - 1.0
                 z2 = (softcap * th) * 1.4426950408889634
                 dtanh = 1.0 - th * th
-                p = tl.math.exp2(z2 - lse2_m[:, None]) * dtanh * rscale_m[:, None]
+                p = tl.math.exp2(z2 - lse2_m[:, None]) * dtanh
             else:
                 z2 = z * 1.4426950408889634
-                p = tl.math.exp2(z2 - lse2_m[:, None]) * rscale_m[:, None]
+                p = tl.math.exp2(z2 - lse2_m[:, None])
+            if HAS_Z_LOSS:
+                p = p * rscale_m[:, None]
+            p = p.to(x_tile.dtype)
+            dx_acc += tl.dot(p, e_tile, out_dtype=tl.float32)
+
+        if v_full_end < v_end:
+            offs_v = v_full_end + tl.arange(0, BV)
+            mask_v = offs_v < v_end
+            if EVEN_K:
+                e_tile = tl.load(
+                    E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
+                    mask=mask_v[:, None],
+                    other=0.0,
+                )
+            else:
+                e_tile = tl.load(
+                    E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
+                    mask=mask_v[:, None] & (offs_k[None, :] < F_dim),
+                    other=0.0,
+                )
+            z = tl.dot(x_tile, tl.trans(e_tile), out_dtype=tl.float32)
+            if HAS_SOFTCAP:
+                th = 2.0 * tl.sigmoid(2.0 * (z / softcap)) - 1.0
+                z2 = (softcap * th) * 1.4426950408889634
+                dtanh = 1.0 - th * th
+                p = tl.math.exp2(z2 - lse2_m[:, None]) * dtanh
+            else:
+                z2 = z * 1.4426950408889634
+                p = tl.math.exp2(z2 - lse2_m[:, None])
+            if HAS_Z_LOSS:
+                p = p * rscale_m[:, None]
             p = tl.where(mask_v[None, :], p, 0.0).to(x_tile.dtype)
             dx_acc += tl.dot(p, e_tile, out_dtype=tl.float32)
 
-        dx_acc = dx_acc * inv_prob_scale
-        tl.store(
-            DX_PART_ptr + pid_s * stride_dxs + offs_m[:, None] * stride_dxn + offs_k[None, :] * stride_dxf,
-            dx_acc,
-            mask=mask_m[:, None] & mask_k[None, :],
-        )
+        if HAS_Z_LOSS:
+            dx_acc = dx_acc * inv_prob_scale
+        else:
+            g_scalar = tl.load(GO_ptr) * inv_prob_scale
+            dx_acc = dx_acc * g_scalar
+
+        if EVEN_K:
+            tl.store(
+                DX_PART_ptr + pid_s * stride_dxs + offs_m[:, None] * stride_dxn + offs_k[None, :] * stride_dxf,
+                dx_acc,
+                mask=mask_m[:, None],
+            )
+        else:
+            tl.store(
+                DX_PART_ptr + pid_s * stride_dxs + offs_m[:, None] * stride_dxn + offs_k[None, :] * stride_dxf,
+                dx_acc,
+                mask=mask_m[:, None] & (offs_k[None, :] < F_dim),
+            )
 
     @triton.jit
     def _cce_bwd_de_kernel(
@@ -184,6 +281,7 @@ if _HAS_TRITON:
         E_ptr,
         LSE2_ptr,
         ROW_SCALE_ptr,
+        GO_ptr,
         DE_ptr,
         N,
         V,
@@ -198,52 +296,107 @@ if _HAS_TRITON:
         prob_scale,
         inv_prob_scale,
         HAS_SOFTCAP: tl.constexpr,
+        HAS_Z_LOSS: tl.constexpr,
         BM: tl.constexpr,
         BV: tl.constexpr,
         BK: tl.constexpr,
+        EVEN_K: tl.constexpr,
     ):
         pid_v = tl.program_id(0)
         offs_v = pid_v * BV + tl.arange(0, BV)
         mask_v = offs_v < V
         offs_k = tl.arange(0, BK)
-        mask_k = offs_k < F_dim
 
-        e_tile = tl.load(
-            E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
-            mask=mask_v[:, None] & mask_k[None, :],
-            other=0.0,
-        )
-        de_acc = tl.zeros((BV, BK), dtype=tl.float32)
-
-        for m in range(0, N, BM):
-            offs_m = m + tl.arange(0, BM)
-            mask_m = offs_m < N
-            x_tile = tl.load(
-                X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf,
-                mask=mask_m[:, None] & mask_k[None, :],
+        if EVEN_K:
+            e_tile = tl.load(
+                E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
+                mask=mask_v[:, None],
                 other=0.0,
             )
-            lse2_m = tl.load(LSE2_ptr + offs_m, mask=mask_m, other=0.0)
-            rscale_m = tl.load(ROW_SCALE_ptr + offs_m, mask=mask_m, other=0.0) * prob_scale
+        else:
+            e_tile = tl.load(
+                E_ptr + offs_v[:, None] * stride_ev + offs_k[None, :] * stride_ef,
+                mask=mask_v[:, None] & (offs_k[None, :] < F_dim),
+                other=0.0,
+            )
+        de_acc = tl.zeros((BV, BK), dtype=tl.float32)
 
+        m_full_end = (N // BM) * BM
+        for m in range(0, m_full_end, BM):
+            offs_m = m + tl.arange(0, BM)
+            if EVEN_K:
+                x_tile = tl.load(X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf)
+            else:
+                x_tile = tl.load(
+                    X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf,
+                    mask=offs_k[None, :] < F_dim,
+                    other=0.0,
+                )
+            lse2_m = tl.load(LSE2_ptr + offs_m)
             z = tl.dot(e_tile, tl.trans(x_tile), out_dtype=tl.float32)
             if HAS_SOFTCAP:
                 th = 2.0 * tl.sigmoid(2.0 * (z / softcap)) - 1.0
                 z2 = (softcap * th) * 1.4426950408889634
                 dtanh = 1.0 - th * th
-                p = tl.math.exp2(z2 - lse2_m[None, :]) * dtanh * rscale_m[None, :]
+                p = tl.math.exp2(z2 - lse2_m[None, :]) * dtanh
             else:
                 z2 = z * 1.4426950408889634
-                p = tl.math.exp2(z2 - lse2_m[None, :]) * rscale_m[None, :]
+                p = tl.math.exp2(z2 - lse2_m[None, :])
+            if HAS_Z_LOSS:
+                rscale_m = tl.load(ROW_SCALE_ptr + offs_m) * prob_scale
+                p = p * rscale_m[None, :]
+            p = p.to(x_tile.dtype)
+            de_acc += tl.dot(p, x_tile, out_dtype=tl.float32)
+
+        if m_full_end < N:
+            offs_m = m_full_end + tl.arange(0, BM)
+            mask_m = offs_m < N
+            if EVEN_K:
+                x_tile = tl.load(
+                    X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf,
+                    mask=mask_m[:, None],
+                    other=0.0,
+                )
+            else:
+                x_tile = tl.load(
+                    X_ptr + offs_m[:, None] * stride_xn + offs_k[None, :] * stride_xf,
+                    mask=mask_m[:, None] & (offs_k[None, :] < F_dim),
+                    other=0.0,
+                )
+            lse2_m = tl.load(LSE2_ptr + offs_m, mask=mask_m, other=1e9)
+            z = tl.dot(e_tile, tl.trans(x_tile), out_dtype=tl.float32)
+            if HAS_SOFTCAP:
+                th = 2.0 * tl.sigmoid(2.0 * (z / softcap)) - 1.0
+                z2 = (softcap * th) * 1.4426950408889634
+                dtanh = 1.0 - th * th
+                p = tl.math.exp2(z2 - lse2_m[None, :]) * dtanh
+            else:
+                z2 = z * 1.4426950408889634
+                p = tl.math.exp2(z2 - lse2_m[None, :])
+            if HAS_Z_LOSS:
+                rscale_m = tl.load(ROW_SCALE_ptr + offs_m, mask=mask_m, other=0.0) * prob_scale
+                p = p * rscale_m[None, :]
             p = tl.where(mask_m[None, :], p, 0.0).to(x_tile.dtype)
             de_acc += tl.dot(p, x_tile, out_dtype=tl.float32)
 
-        de_acc = de_acc * inv_prob_scale
-        tl.store(
-            DE_ptr + offs_v[:, None] * stride_dev + offs_k[None, :] * stride_def,
-            de_acc,
-            mask=mask_v[:, None] & mask_k[None, :],
-        )
+        if HAS_Z_LOSS:
+            de_acc = de_acc * inv_prob_scale
+        else:
+            g_scalar = tl.load(GO_ptr) * inv_prob_scale
+            de_acc = de_acc * g_scalar
+
+        if EVEN_K:
+            tl.store(
+                DE_ptr + offs_v[:, None] * stride_dev + offs_k[None, :] * stride_def,
+                de_acc,
+                mask=mask_v[:, None],
+            )
+        else:
+            tl.store(
+                DE_ptr + offs_v[:, None] * stride_dev + offs_k[None, :] * stride_def,
+                de_acc,
+                mask=mask_v[:, None] & (offs_k[None, :] < F_dim),
+            )
 
     # ------------------------------------------------------------------
     # Fallback Chunked In-Place Triton CE Kernel (fp32 exact / F > 128)
@@ -327,14 +480,14 @@ def _select_compute_dtype(hidden: torch.Tensor) -> torch.dtype:
     return torch.float32
 
 
-def _choose_cce_split_v(N: int, V: int, BV: int) -> int:
+def _choose_cce_split_v(N: int, V: int, BV: int, *, prefer_splits: int = 4) -> int:
     max_splits = max(1, (V + BV - 1) // BV)
     if V < 4096:
         sv = 1
     elif N >= 2048:
-        sv = 4
+        sv = prefer_splits
     elif N >= 512:
-        sv = 8
+        sv = max(8, prefer_splits)
     else:
         sv = 16
     return min(sv, max_splits)
@@ -377,10 +530,15 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
             x = flat_h if op_w is None else F.linear(flat_h, op_w)
             x = x.contiguous()
 
-            BM = 64
-            BV = 64
             BK = max(16, triton.next_power_of_2(F_dim))
-            SPLIT_V = _choose_cce_split_v(N, V, BV)
+            even_k = F_dim == BK
+            if BK <= 32 and N >= 128:
+                BM, BV, pref_sv, fwd_stages = 128, 64, 8, 3
+            elif BK <= 64:
+                BM, BV, pref_sv, fwd_stages = 64, 64, 4, 3
+            else:
+                BM, BV, pref_sv, fwd_stages = 64, 64, 4, 1
+            SPLIT_V = _choose_cce_split_v(N, V, BV, prefer_splits=pref_sv)
             has_softcap = softcap is not None and softcap > 0.0
             cap_val = float(softcap) if has_softcap else 1.0
 
@@ -404,8 +562,9 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
                 BV=BV,
                 BK=BK,
                 SPLIT_V=SPLIT_V,
+                EVEN_K=even_k,
                 num_warps=4,
-                num_stages=2 if BK <= 64 else 1,
+                num_stages=fwd_stages,
             )
             lse = lse_part[0] if SPLIT_V == 1 else torch.logsumexp(lse_part, dim=0)
 
@@ -433,7 +592,6 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
             or ctx.needs_input_grad[3]
         )
         if needs_any:
-            # Save compact pre-projected tensors (never [N, V] logits!)
             ctx.save_for_backward(
                 flat_h if ctx.needs_input_grad[2] else None,
                 x,
@@ -473,22 +631,27 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
         cap_val = float(ctx.softcap) if has_softcap else 1.0
         has_z_loss = ctx.z_loss_coef > 0.0
 
-        row_scale_base = torch.where(valid, go, 0.0)
-        row_scale_pos = row_scale_base * (1.0 + 2.0 * ctx.z_loss_coef * lse) if has_z_loss else row_scale_base
-        lse2 = lse * _LOG2E
-
         # Protect fp16 against subnormal underflow when softmax probs ~ 1/V
         if ctx.compute_dtype == torch.float16 and V > 8192:
             prob_scale = 256.0
             inv_prob_scale = 1.0 / 256.0
+            log2_prob_shift = 8.0
         else:
             prob_scale = 1.0
             inv_prob_scale = 1.0
+            log2_prob_shift = 0.0
 
-        BM = 64
-        BV = 64
+        row_scale_base = torch.where(valid, go, 0.0)
+        if has_z_loss:
+            row_scale_pos = row_scale_base * (1.0 + 2.0 * ctx.z_loss_coef * lse)
+            lse2 = lse * _LOG2E
+        else:
+            row_scale_pos = row_scale_base  # unused inside kernel when HAS_Z_LOSS=False
+            # Fold prob_scale (exact power-of-2 shift) and valid mask into lse2!
+            lse2 = torch.where(valid, lse * _LOG2E - log2_prob_shift, 1e9)
+
         BK = max(16, triton.next_power_of_2(F_dim))
-        stages = 3 if BK <= 64 else 1
+        even_k = F_dim == BK
 
         grad_h = None
         grad_op = None
@@ -497,13 +660,22 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
         tgt_coef = (-row_scale_base * dtanh_t) if dtanh_t is not None else (-row_scale_base)
 
         if needs_h or needs_op:
-            SPLIT_V = _choose_cce_split_v(N, V, BV)
+            if BK <= 32 and N >= 64:
+                BM_dx, BV_dx, pref_sv, stages_dx = 64, 128, 4, 3
+            elif BK <= 64 and N >= 128:
+                BM_dx, BV_dx, pref_sv, stages_dx = 128, 64, 8, 3
+            elif BK <= 64:
+                BM_dx, BV_dx, pref_sv, stages_dx = 64, 64, 4, 3
+            else:
+                BM_dx, BV_dx, pref_sv, stages_dx = 64, 64, 4, 1
+            SPLIT_V = _choose_cce_split_v(N, V, BV_dx, prefer_splits=pref_sv)
             dx_part = torch.empty((SPLIT_V, N, F_dim), device=x.device, dtype=torch.float32)
-            _cce_bwd_dx_kernel[(SPLIT_V, triton.cdiv(N, BM))](
+            _cce_bwd_dx_kernel[(SPLIT_V, triton.cdiv(N, BM_dx))](
                 x,
                 emb_w,
                 lse2,
                 row_scale_pos,
+                go,
                 dx_part,
                 N,
                 V,
@@ -519,12 +691,14 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
                 prob_scale,
                 inv_prob_scale,
                 HAS_SOFTCAP=has_softcap,
-                BM=BM,
-                BV=BV,
+                HAS_Z_LOSS=has_z_loss,
+                BM=BM_dx,
+                BV=BV_dx,
                 BK=BK,
                 SPLIT_V=SPLIT_V,
+                EVEN_K=even_k,
                 num_warps=4,
-                num_stages=stages,
+                num_stages=stages_dx,
             )
             dx = dx_part[0] if SPLIT_V == 1 else dx_part.sum(dim=0)
             # Exact sparse -1_{v == target} contribution
@@ -539,12 +713,19 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
                     grad_h = dx.to(ctx.hidden_dtype).reshape(ctx.hidden_shape)
 
         if needs_emb:
+            if BK <= 64 and N >= 128:
+                BM_de, BV_de, stages_de = 128, 64, 3
+            elif BK <= 64:
+                BM_de, BV_de, stages_de = 64, 64, 3
+            else:
+                BM_de, BV_de, stages_de = 64, 64, 1
             de = torch.empty((V, F_dim), device=x.device, dtype=torch.float32)
-            _cce_bwd_de_kernel[(triton.cdiv(V, BV),)](
+            _cce_bwd_de_kernel[(triton.cdiv(V, BV_de),)](
                 x,
                 emb_w,
                 lse2,
                 row_scale_pos,
+                go,
                 de,
                 N,
                 V,
@@ -559,11 +740,13 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
                 prob_scale,
                 inv_prob_scale,
                 HAS_SOFTCAP=has_softcap,
-                BM=BM,
-                BV=BV,
+                HAS_Z_LOSS=has_z_loss,
+                BM=BM_de,
+                BV=BV_de,
                 BK=BK,
+                EVEN_K=even_k,
                 num_warps=4,
-                num_stages=stages,
+                num_stages=stages_de,
             )
             # Exact sparse -1_{v == target} contribution
             de.index_add_(0, safe_t, x.float() * tgt_coef.unsqueeze(-1))
@@ -604,6 +787,19 @@ def _launch_ce_inplace(
     )
 
 
+def _effective_fallback_chunk_size(chunk_size: int, N: int, V: int, compute_dtype: torch.dtype) -> int:
+    """Scale chunk size up to ~64 MiB logits budget for smaller vocabularies (e.g. V=32k) to cut chunk loop passes."""
+    if chunk_size < 128 or N <= chunk_size:
+        return chunk_size
+    elem_bytes = 2 if compute_dtype in (torch.bfloat16, torch.float16) else 4
+    budget_rows = (64 * 1024 * 1024) // max(1, V * elem_bytes)
+    # Round down to power-of-2 multiple of 64, capped at N and 2048
+    if budget_rows <= chunk_size:
+        return chunk_size
+    eff = min(N, 2048, (budget_rows // 64) * 64)
+    return max(chunk_size, eff)
+
+
 class _TritonFusedLinearCEFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -621,6 +817,8 @@ class _TritonFusedLinearCEFn(torch.autograd.Function):
         flat_h = hidden.reshape(-1, hidden.size(-1)).to(compute_dtype).contiguous()
         flat_t = targets.reshape(-1).to(torch.long).contiguous()
         N, H = flat_h.shape
+        V = emb_weight.size(0)
+        eff_chunk = _effective_fallback_chunk_size(int(chunk_size), N, V, compute_dtype)
 
         op_w = None if out_proj_weight is None else out_proj_weight.to(compute_dtype).contiguous()
         emb_w = emb_weight.to(compute_dtype).contiguous()
@@ -633,24 +831,26 @@ class _TritonFusedLinearCEFn(torch.autograd.Function):
         fast_no_recompute = needs_any and emb_weight.numel() <= 64_000_000
 
         total = flat_h.new_zeros((), dtype=torch.float32)
-        losses_buf = torch.empty((min(chunk_size, max(1, N)),), device=hidden.device, dtype=torch.float32)
+        losses_buf = torch.empty((min(eff_chunk, max(1, N)),), device=hidden.device, dtype=torch.float32)
 
         if fast_no_recompute:
             grad_h_unit = torch.empty((N, H), device=hidden.device, dtype=compute_dtype) if needs_h else None
+            use_bf16_addmm_emb = (
+                needs_emb
+                and compute_dtype == torch.bfloat16
+                and emb_weight.dtype == torch.bfloat16
+            )
             grad_op_unit = (
                 torch.zeros(op_w.shape, device=hidden.device, dtype=torch.float32)
                 if needs_op
                 else None
             )
-            grad_emb_unit = (
-                torch.zeros(emb_w.shape, device=hidden.device, dtype=torch.float32)
-                if needs_emb
-                else None
-            )
+            grad_emb_unit = None
 
             with torch.no_grad():
-                for start in range(0, N, chunk_size):
-                    end = min(N, start + chunk_size)
+                first_chunk = True
+                for start in range(0, N, eff_chunk):
+                    end = min(N, start + eff_chunk)
                     c = end - start
                     h_c = flat_h[start:end]
                     t_c = flat_t[start:end]
@@ -663,17 +863,38 @@ class _TritonFusedLinearCEFn(torch.autograd.Function):
                     total = total + l_buf.sum()
 
                     if needs_h or needs_op:
-                        grad_x = torch.matmul(logits, emb_w)
-                    if needs_emb:
-                        grad_emb_unit.add_(torch.matmul(logits.t(), x))
-                    if needs_op:
-                        grad_op_unit.add_(torch.matmul(grad_x.t(), h_c))
-                    if needs_h:
-                        if op_w is not None:
-                            grad_h_unit[start:end] = torch.matmul(grad_x, op_w)
+                        if op_w is None and needs_h and not needs_op:
+                            torch.mm(logits, emb_w, out=grad_h_unit[start:end])
+                            grad_x = None
                         else:
-                            grad_h_unit[start:end] = grad_x
+                            grad_x = torch.mm(logits, emb_w)
+                            if needs_op:
+                                grad_op_unit.add_(torch.mm(grad_x.t(), h_c))
+                            if needs_h:
+                                if op_w is not None:
+                                    torch.mm(grad_x, op_w, out=grad_h_unit[start:end])
+                                else:
+                                    grad_h_unit[start:end].copy_(grad_x)
+                    if needs_emb:
+                        if use_bf16_addmm_emb:
+                            if first_chunk:
+                                grad_emb_unit = torch.mm(logits.t(), x)
+                            else:
+                                grad_emb_unit.addmm_(logits.t(), x)
+                        else:
+                            if first_chunk:
+                                grad_emb_unit = torch.mm(logits.t(), x).float()
+                            else:
+                                grad_emb_unit.add_(torch.mm(logits.t(), x))
                     del logits
+                    first_chunk = False
+
+            if needs_emb and grad_emb_unit is None:
+                grad_emb_unit = torch.zeros(
+                    emb_w.shape,
+                    device=hidden.device,
+                    dtype=(torch.bfloat16 if use_bf16_addmm_emb else torch.float32),
+                )
 
             ctx.fast_path = True
             ctx.save_for_backward(grad_h_unit, grad_op_unit, grad_emb_unit)
@@ -684,8 +905,8 @@ class _TritonFusedLinearCEFn(torch.autograd.Function):
             return total
 
         with torch.no_grad():
-            for start in range(0, N, chunk_size):
-                end = min(N, start + chunk_size)
+            for start in range(0, N, eff_chunk):
+                end = min(N, start + eff_chunk)
                 c = end - start
                 h_c = flat_h[start:end]
                 t_c = flat_t[start:end]
@@ -700,7 +921,7 @@ class _TritonFusedLinearCEFn(torch.autograd.Function):
 
         ctx.fast_path = False
         ctx.save_for_backward(flat_h, flat_t, out_proj_weight, emb_weight)
-        ctx.chunk_size = chunk_size
+        ctx.chunk_size = eff_chunk
         ctx.ignore_index = int(ignore_index)
         ctx.z_loss_coef = float(z_loss_coef)
         ctx.softcap = softcap
@@ -728,6 +949,8 @@ class _TritonFusedLinearCEFn(torch.autograd.Function):
                     gop = gop.to(ctx.op_dtype)
             if grad_emb_unit is None:
                 gemb = None
+            elif grad_emb_unit.dtype == ctx.emb_dtype:
+                gemb = grad_emb_unit * go.to(grad_emb_unit.dtype)
             else:
                 gemb = grad_emb_unit * go
                 if gemb.dtype != ctx.emb_dtype:

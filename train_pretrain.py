@@ -114,6 +114,8 @@ def build_train_config(
     device: str = "cpu",
     optimizer: str = "adamw",
     elastic_training: bool = False,
+    fp8: bool = False,
+    step_in_backward: bool = False,
 ) -> TrainConfig:
     """Build a bounded training config for a smoke/pretrain run."""
     return TrainConfig(
@@ -126,8 +128,10 @@ def build_train_config(
         grad_clip_norm=1.0,
         gradient_accumulation_steps=1,
         optimizer=optimizer,
+        step_in_backward=step_in_backward,
         elastic_training=elastic_training,
         precision=precision,
+        fp8=fp8,
         eval_every_steps=500,
         log_every_steps=10,
         checkpoint_every_steps=500,
@@ -172,7 +176,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--embedding-size", type=int, default=16)
     parser.add_argument("--max-positions", type=int, default=512)
     parser.add_argument("--vocab-size", type=int, default=V)
-    parser.add_argument("--optimizer", default="adamw", choices=["adamw", "muon", "adamw_int8", "sgd"])
+    parser.add_argument(
+        "--optimizer",
+        default="adamw",
+        choices=["adamw", "adamw_int8", "adamw_mini", "muon", "muon_pe", "normuon", "sgd"],
+    )
+    parser.add_argument("--fp8", action="store_true", help="enable native sm_89+ FP8 E4M3 training")
+    parser.add_argument("--step-in-backward", action="store_true", help="enable L2-hot in-backward updates + fused MoE dW+MiniAdamW")
     parser.add_argument("--frontier", action="store_true", help="enable frontier architecture features")
     parser.add_argument("--moe", action="store_true", help="enable Mixture-of-Experts FFN")
     parser.add_argument("--elastic", action="store_true", help="enable Matryoshka/elastic co-training")
@@ -210,6 +220,8 @@ def main(argv: list[str] | None = None) -> tuple[NeuratalModel, list[dict]]:
         device=args.device,
         optimizer=args.optimizer,
         elastic_training=args.elastic,
+        fp8=args.fp8,
+        step_in_backward=args.step_in_backward,
     )
 
     num_sequences = max(4 * args.batch_size, 64)

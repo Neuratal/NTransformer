@@ -58,6 +58,7 @@ class KVCache:
         self._value_scales: list[torch.Tensor] = []
         self._length = 0
         self._pending = 0  # tokens written by update() awaiting commit()
+        self._canon_states: dict[tuple[int, str], torch.Tensor] = {}
 
     # ------------------------------------------------------------------
     @property
@@ -197,6 +198,29 @@ class KVCache:
             )
         return self._keys[layer_idx], self._values[layer_idx], None, None
 
+    def prepare_write_1tok(
+        self, layer_idx: int, batch_size: int, device: torch.device, dtype: torch.dtype
+    ):
+        """Validate & initialize cache for a fused single-token write; returns (start_pos, kv_len, k_buf, v_buf, ks, vs)."""
+        if not (0 <= layer_idx < self.num_layers):
+            raise ValueError(f"layer_idx out of range: {layer_idx}")
+        if not self.is_initialized:
+            self.initialize(batch_size, device, dtype)
+        elif batch_size != self.batch_size:
+            raise RuntimeError(f"batch size changed from {self.batch_size} to {batch_size}")
+        elif device != self.device or dtype != self.dtype:
+            raise RuntimeError(f"cache device/dtype mismatch: ({self.device}, {self.dtype}) vs ({device}, {dtype})")
+        start = self._length
+        end = start + 1
+        if end > self.capacity:
+            raise CacheOverflowError(
+                f"KV cache overflow at layer {layer_idx}: capacity={self.capacity}, "
+                f"current length={self._length}, incoming tokens=1"
+            )
+        self._pending = 1
+        k_buf, v_buf, ks, vs = self.get_decode_buffers(layer_idx)
+        return start, end, k_buf, v_buf, ks, vs
+
     def commit(self, num_tokens: int) -> None:
         """Advance the cache by ``num_tokens``. Must be called exactly once per forward pass."""
         if num_tokens < 1:
@@ -215,12 +239,14 @@ class KVCache:
         """Rewind length to zero, keeping the allocated buffers."""
         self._length = 0
         self._pending = 0
+        self._canon_states.clear()
 
     def memory_bytes(self) -> int:
         total = sum(t.numel() * t.element_size() for t in self._keys)
         total += sum(t.numel() * t.element_size() for t in self._values)
         total += sum(t.numel() * t.element_size() for t in self._key_scales)
         total += sum(t.numel() * t.element_size() for t in self._value_scales)
+        total += sum(t.numel() * t.element_size() for t in self._canon_states.values())
         return total
 
     def __repr__(self) -> str:
@@ -254,6 +280,7 @@ class HybridCache:
         self._states: list[Optional[torch.Tensor]] = []
         self._length = 0
         self._pending = 0
+        self._canon_states: dict[tuple[int, str], torch.Tensor] = {}
         self.batch_size = None
         self.device = None
         self.dtype = None
@@ -379,6 +406,27 @@ class HybridCache:
             )
         return self._keys[layer_idx], self._values[layer_idx], None, None
 
+    def prepare_write_1tok(
+        self, layer_idx: int, batch_size: int, device: torch.device, dtype: torch.dtype
+    ):
+        """Validate & initialize hybrid cache for a fused single-token GQA write."""
+        if not self.is_initialized:
+            self.initialize(batch_size, device, dtype)
+        elif batch_size != self.batch_size:
+            raise RuntimeError(f"batch size changed from {self.batch_size} to {batch_size}")
+        elif device != self.device or dtype != self.dtype:
+            raise RuntimeError(f"cache device/dtype mismatch: ({self.device}, {self.dtype}) vs ({device}, {dtype})")
+        start = self._length
+        end = start + 1
+        if end > self.capacity:
+            raise CacheOverflowError(
+                f"KV cache overflow at layer {layer_idx}: capacity={self.capacity}, "
+                f"current length={self._length}, incoming tokens=1"
+            )
+        self._pending = 1
+        k_buf, v_buf, ks, vs = self.get_decode_buffers(layer_idx)
+        return start, end, k_buf, v_buf, ks, vs
+
     # DeltaNet state interface
     def layer_state(self, layer_idx: int) -> torch.Tensor:
         return self._states[layer_idx]
@@ -407,6 +455,7 @@ class HybridCache:
     def reset(self) -> None:
         self._length = 0
         self._pending = 0
+        self._canon_states.clear()
         for st in self._states:
             if st is not None:
                 st.zero_()
@@ -417,6 +466,7 @@ class HybridCache:
             for t in lst:
                 if t is not None:
                     total += t.numel() * t.element_size()
+        total += sum(t.numel() * t.element_size() for t in self._canon_states.values())
         return total
 
 
