@@ -219,7 +219,8 @@ def _generate_cuda_graph(
             if eos_token_id is not None and int(next_tokens.item()) == eos_token_id:
                 break
             if step + 1 < max_new_tokens:
-                logits = session.step_tensor(next_tokens).unsqueeze(0)
+                next_raw = session.step_tensor(next_tokens)
+                logits = next_raw.unsqueeze(0) if next_raw.dim() == 1 else next_raw
         return generated[:, :cur_len]
     finally:
         session.close()

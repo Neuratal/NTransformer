@@ -1,22 +1,40 @@
-# NTransformer (Neuratal Transformer) v2.2.1
+# NTransformer (Neuratal Transformer) v2.2.2
 
 **An ultra-fast, transparent PyTorch + Triton + FP8 decoder-only Transformer architecture, training engine, and CUDA-graph decode stack — built to push single GPUs (from an 8 GB RTX 4060 Laptop to an 80 GB H100) right up to hardware roofline.**
 
 Train **Dense (GQA, RoPE, SwiGLU, RMSNorm, G1 Gated Attention, Canon-ABCD)**, **sparse & coarse Mixture-of-Experts (Grouped-GEMM & FP8SwiGLU MoE)**, and **Frontier (Gated DeltaNet + mHC/Sinkhorn + softcap `flex_attention`)** models with custom fused Triton kernels, **`MiniAdamW` (`266.5 GB/s`)**, and **chunked BF16 `Muon PE(4)`**.
 
-[![Release](https://img.shields.io/badge/release-v2.2.1-brightgreen.svg)](https://github.com/Neuratal/NTransformer/releases/tag/v2.2.1)
+[![Release](https://img.shields.io/badge/release-v2.2.2-brightgreen.svg)](https://github.com/Neuratal/NTransformer/releases/tag/v2.2.2)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%E2%89%A53.10-blue.svg)](https://www.python.org/)
-[![Tests](https://img.shields.io/badge/tests-574%20passed%20%C2%B7%203%20skipped-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-580%20passed%20%C2%B7%203%20skipped-brightgreen.svg)](tests/)
 [![GPU](https://img.shields.io/badge/verified-RTX%204060%208GB%20%28sm__89%2B%29-76B900.svg)](#measured-benchmarks-rtx-4060-laptop-8-gb)
 
 <p align="center">
-  <img src="docs/assets/but_it_refused.jpg" alt="But it refused - NTransformer v2.2.1" width="520">
+  <img src="docs/assets/but_it_refused.jpg" alt="But it refused - NTransformer v2.2.2" width="520">
 </p>
 
 ---
 
-## What's New in v2.2.1 *(v2.1 + v2.2 + v2.2.1 Overhaul on top of v2.0.0)*
+## What's New in v2.2.2 — Autonomous Audit, 7 Real Bug Fixes & `+26.6%` Fused MoE
+
+Right before starting our next long pretraining run on `v2.2.1`, we ran a paranoid top-to-bottom autonomous correctness audit and profiler pass — and caught **7 real P0/P1 bugs** plus two Triton tile bottlenecks hiding in plain sight:
+
+| `v2.2.2` Upgrade | Before (`v2.2.1`) | After (**`v2.2.2`**) | Gain / Impact |
+|---|---:|---:|---|
+| **`MoE 280M` (`FP8 + MiniAdamW in_bwd`)** | `80.1 ms` (`51.2k tok/s`) | **`63.3 ms` (`64.8k tok/s`)** | **`+26.6%` E2E** (`64×64` fused `bwd_dw+MiniAdamW`, `-20.6%` kernel, won/tied 12/12 shapes) |
+| **`Dense 141M` (`T=2048, FP8, MiniAdamW`)** | `172.4 ms` (`35.6k tok/s`) | **`154.4 ms` (`39.8k tok/s`)** | **`+11.7%` E2E** (`64×128` Cut-CE tiles for `N≤4096`; kept `128×64` for `N>4096` after catching a `+7%` regression) |
+| **`MoE 280M BF16` CUDA-Graph Decode** | `289.2 tok/s` (eager) | **`1,461.5 tok/s`** | **`4.35×` vs eager** *(+ `Dense 141M +G1QKV`: **`708.1 tok/s`**, `7.48×` vs eager)* |
+| **CUDA-Graph `generate()` Sampling & Rep. Penalty** | 3-D `[1,1,V]` crash | **Fixed + bit-exact** | Removed extra `.unsqueeze(0)` breaking `do_sample=True` & `repetition_penalty != 1.0` |
+| **`MoE + Canon-ABCD` (`use_canon_layers=True`)** | CPU crash / silent CUDA skip | **CPU=CUDA parity + cached decode** | Disabled ill-defined 2-D `canon_d` on routed experts; kept 3-D zero-masked `canon_d` on `shared_expert` |
+| **Pinned Host-Buffer Prefetcher DMA Race** | 2-slot race window | **Event-fenced** | Per-slot `torch.cuda.Event` sync prevents CPU overwriting pinned buffers mid-H2D DMA |
+| **WSD Checkpoints, `eval()` Grads, Elastic & Validation** | 4 silent edge-case bugs | **All 4 fixed + tested** | WSD `scheduler_name` saved honestly, `GQA` `eval()`+grad guarded, `slice_model()` preserves Canon, `HybridCache`/speculative/small-val validated |
+
+*(All `v2.1 + v2.2 + v2.2.1` architectural and roofline gains remain intact below — test suite now at **`580 passed, 3 skipped, 0 failed`**.)*
+
+---
+
+## Core Engine Highlights *(v2.1 + v2.2 + v2.2.1 Foundation)*
 
 In `v2.0.0` we said *"next round is going bigger, Dense, and wiser."* Before training our next model, we spent days ripping apart every remaining millisecond and megabyte on an **RTX 4060 Laptop (`7.625 GiB` usable VRAM, `sm_89`)** until all three training architectures hit hardware roofline (**`48.0 TFLOPS` BF16 Muon**, **`50.5 TFLOPS` real Dense FP8**, **`266.5 GB/s` L2-assisted optimizer bandwidth**):
 
@@ -77,9 +95,9 @@ In `v2.0.0` we said *"next round is going bigger, Dense, and wiser."* Before tra
 ## Comparison with Well-Known Frameworks
 
 Full honest matrix in [`docs/comparison.md`](docs/comparison.md):
-- **vs Hugging Face Transformers / Unsloth:** HF is the massive model zoo & serving ecosystem; Unsloth excels at LoRA/QLoRA fine-tuning. **NTransformer v2.2.1** is a lean, zero-black-box **from-scratch pretraining & decode engine** shipping FP8, `MiniAdamW`, BF16 `Muon PE(4)`, Cut-CE, Grouped/Coarse MoE, Gated DeltaNet, G1 Gated Attention, and Canon in one readable Apache-2.0 repo.
+- **vs Hugging Face Transformers / Unsloth:** HF is the massive model zoo & serving ecosystem; Unsloth excels at LoRA/QLoRA fine-tuning. **NTransformer v2.2.2** is a lean, zero-black-box **from-scratch pretraining & decode engine** shipping FP8, `MiniAdamW`, BF16 `Muon PE(4)`, Cut-CE, Grouped/Coarse MoE, Gated DeltaNet, G1 Gated Attention, and Canon in one readable Apache-2.0 repo.
 - **vs Megatron-LM / Transformer Engine:** Those own multi-node H100/B200 clusters (TP/PP/EP/NCCL). **NTransformer** pushes a **single 8 GB laptop GPU** (or single datacenter GPU) straight to hardware roofline without cluster complexity. *(Multi-GPU NCCL is not done yet; CPU `gloo` DDP is verified.)*
-- **vs nanoGPT:** nanoGPT is a minimalist GPT-2 teaching script. **NTransformer** is a full modern kernel & optimizer engine with `574` passing tests and bit-exact deterministic resume.
+- **vs nanoGPT:** nanoGPT is a minimalist GPT-2 teaching script. **NTransformer** is a full modern kernel & optimizer engine with `580` passing tests and bit-exact deterministic resume.
 
 ---
 
@@ -114,7 +132,7 @@ model, history = train(model, ds, None, cfg_train)
 ```
 
 ```bash
-python -m pytest tests/ -q                                   # 574 passed, 3 skipped
+python -m pytest tests/ -q                                   # 580 passed, 3 skipped
 python benchmarks/benchmark_perf_suite.py --out benchmarks/latest_results.json
 ```
 
@@ -122,7 +140,7 @@ python benchmarks/benchmark_perf_suite.py --out benchmarks/latest_results.json
 
 ## Documentation
 
-- [Optimization Log (v2.0 → v2.2.1)](OPTIMIZATION_LOG.md) · [Optimization Report](benchmarks/OPTIMIZATION_REPORT.md) · [Next Steps](NEXT_STEPS.md)
+- [Optimization Log (v2.0 → v2.2.2)](OPTIMIZATION_LOG.md) · [Optimization Report](benchmarks/OPTIMIZATION_REPORT.md) · [Next Steps](NEXT_STEPS.md)
 - [Performance Verification (2026-12-16)](docs/performance_verification_2026-12-16.md)
 - [Framework Comparison](docs/comparison.md) · [Architecture](docs/architecture.md) · [Training](docs/training.md) · [Inference](docs/inference.md)
 - [Context Length (16K/32K)](docs/context-length.md) · [Tokenizer Integration](docs/tokenizer-integration.md) · [Limitations](docs/limitations.md) · [Changelog](CHANGELOG.md)
@@ -139,11 +157,21 @@ python benchmarks/benchmark_perf_suite.py --out benchmarks/latest_results.json
 
 ## A Note From Behind the Keyboard
 
-In `v2.0.0`, right after watching my first 20-hour model hit a `10M`-active wall, I told you I wasn't quitting — that I'd come back stronger.
+I'll be completely honest with you: after shipping `v2.2.1`, I genuinely thought we were done tweaking the engine and ready to hit "go" on our next big pretraining run.
 
-So I went back to the profiler. Rewrote the FP8 path from scratch. Built `MiniAdamW` past `266 GB/s`. Shrank `Muon` state VRAM in half. Got a **1B MoE training without gradient checkpointing** and a **1.8B MoE fitting inside 8 GB VRAM**, pushed **Dense 149M past `40.8k tok/s` on a laptop**, and cracked **`1,140+ tok/s`** CUDA-graph decode.
+Famous last words.
 
-Next up: putting this exact `v2.2.1` engine to work on **`Neuratal-NOS2-400M-G`** — bigger, Dense, full-width embeddings, zero-attribution, and wiser.
+Out of pure paranoia (and a healthy distrust of my own past confidence), we tore the entire repository open for an autonomous bug-hunt and profiler audit — and *oh boy*, am I glad we didn't skip it:
+
+- A single `.unsqueeze(0)` was quietly turning CUDA-graph logits into 3-D pasta the second anyone dared enable `do_sample=True` or `repetition_penalty` — because apparently my past self assumed nobody would ever want to *sample* from a language model.
+- Turning on `MoE + Canon` crashed on CPU with a polite `ValueError`, while on CUDA the Triton grouped MoE just smiled, nodded, skipped `canon_d` completely, and handed back zero gradients like nothing happened.
+- Our 2-slot pinned host-buffer prefetcher was politely asking CPU and async H2D DMA not to trample each other using nothing but vibes and good fortune. It now has actual `torch.cuda.Event` fences.
+- WSD runs were proudly signing every checkpoint's `trainer_meta.json` as `"warmup_cosine"` — identity crisis resolved.
+- And while we were under the hood, we noticed our fused MoE `bwd_dw + MiniAdamW` kernel was feeding Tensor Cores `32×32` appetizer tiles when they wanted `64×64`. Fixing that gave **`MoE 280M` another `+26.6%` end-to-end speedup** (`51.2k → 64.8k tok/s`), Cut-CE tile tuning gave **`Dense 141M` (`T=2048`) `+11.7%`**, and yes — we also caught ourselves making `CCE bwd_dx` 7% *slower* at `N=6144` and reverted that branch immediately, because benchmarks beat ego every day of the week.
+
+Is `v2.2.2` perfect? Probably not — software never is, and any repo that tells you it has zero bugs is either lying or hasn't written tests yet. But every single fix here is backed by a real reproduction, a regression test (`580 passed`), and honest numbers straight off an 8 GB laptop GPU that still refuses to act its size.
+
+Thank you to everyone who starred, forked, poked at the kernels, or just quietly cheered from the sidelines. Now — *for real this time* (probably) — we're taking `v2.2.2` into **`Neuratal-NOS2-400M-G`**.
 
 ***\* But it refused.***
 

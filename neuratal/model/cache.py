@@ -320,7 +320,23 @@ class HybridCache:
         self.batch_size, self.device, self.dtype = batch_size, torch.device(device), dtype
 
     # GQA KV interface
+    def _validate_gqa_layer(self, layer_idx: int) -> None:
+        if not (0 <= layer_idx < self.num_layers):
+            raise ValueError(f"layer_idx out of range: {layer_idx} (num_layers={self.num_layers})")
+        if self.layer_types[layer_idx] != "gqa":
+            raise ValueError(f"layer {layer_idx} is {self.layer_types[layer_idx]!r}, not a 'gqa' layer")
+
     def update(self, layer_idx: int, key: torch.Tensor, value: torch.Tensor):
+        if key.shape != value.shape:
+            raise ValueError(f"key/value shape mismatch: {tuple(key.shape)} vs {tuple(value.shape)}")
+        if key.dim() != 4:
+            raise ValueError(f"key/value must be 4-D [batch, kv_heads, seq, head_dim], got {key.dim()}-D")
+        self._validate_gqa_layer(layer_idx)
+        if key.size(1) != self.num_kv_heads or key.size(3) != self.head_dim:
+            raise ValueError(
+                f"key shape must be [batch, kv_heads={self.num_kv_heads}, seq, head_dim={self.head_dim}], "
+                f"got {tuple(key.shape)}"
+            )
         if not self.is_initialized:
             self.initialize(key.size(0), key.device, key.dtype)
         elif key.size(0) != self.batch_size:
@@ -361,6 +377,14 @@ class HybridCache:
         return self._keys[layer_idx][:, :, :end], self._values[layer_idx][:, :, :end]
 
     def write_only(self, layer_idx: int, key: torch.Tensor, value: torch.Tensor) -> int:
+        if key.shape != value.shape or key.dim() != 4:
+            raise ValueError(f"invalid key/value shapes: {tuple(key.shape)} vs {tuple(value.shape)}")
+        self._validate_gqa_layer(layer_idx)
+        if key.size(1) != self.num_kv_heads or key.size(3) != self.head_dim:
+            raise ValueError(
+                f"key shape must be [batch, kv_heads={self.num_kv_heads}, seq, head_dim={self.head_dim}], "
+                f"got {tuple(key.shape)}"
+            )
         if not self.is_initialized:
             self.initialize(key.size(0), key.device, key.dtype)
         elif key.size(0) != self.batch_size:
@@ -410,6 +434,7 @@ class HybridCache:
         self, layer_idx: int, batch_size: int, device: torch.device, dtype: torch.dtype
     ):
         """Validate & initialize hybrid cache for a fused single-token GQA write."""
+        self._validate_gqa_layer(layer_idx)
         if not self.is_initialized:
             self.initialize(batch_size, device, dtype)
         elif batch_size != self.batch_size:

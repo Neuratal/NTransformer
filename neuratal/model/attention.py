@@ -330,6 +330,7 @@ class GQAAttention(nn.Module):
             if (
                 q_len == 1
                 and not self.training
+                and not torch.is_grad_enabled()
                 and self.attention_implementation == "sdpa"
                 and hasattr(past_key_values, "write_only")
                 and can_use_triton_kv_decode(q)

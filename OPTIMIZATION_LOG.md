@@ -217,3 +217,41 @@ Hardware roofline probe on RTX 4060 Laptop (`sm_89`, Ada Lovelace): `cuBLAS BF16
     - Safest/Highest-Quality 24h MoE: `FP8-MoE E4k2 196.4M-A118.6M` (`L=9, ed=1408`, `34,518 tok/s` at `ga=8`, `4.24 GiB`, **`21.2h` real on `20A`**, `1.34B` tok/expert; `L=10` `216.4M-A129.9M` achieved **`VAL = 8.6561`**, #1 MoE).
     - Max Total+Active 24h MoE: `FP8-MoE E8k2 323.9M-A111.5M` (`L=9, ed=1280`, `30,471–30,839 tok/s` at `ga=8`, `5.39 GiB`, **`22.6h` real on `20A`**, `600M` tok/expert, **`VAL = 8.7032`**).
 - **Full Test Suite:** **`574 passed, 3 skipped, 0 failed`** (`PYTHONPATH=. .venv/bin/python -m pytest -q`, `1m28s`, exit code `0`).
+
+---
+
+## v2.2.2 Autonomous Bug-Hunt Hardening & Triton Tile-Tuning Sprint
+
+Conducted a full top-to-bottom mathematical correctness, training/inference reliability, and Triton kernel profiling audit on top of `v2.2.1` (`9f051c1`, RTX 4060 Laptop 8 GB, `torch 2.15.0+cu132`, `CUDA 13.2`, `Triton 3.9.0`).
+
+### 7 Confirmed P0/P1 Correctness & Reliability Fixes (`tests/test_sprint_regressions.py`)
+1. **P0 — CUDA-Graph `generate()` Sampling & Repetition-Penalty Crash (`generation.py`, `graph_decode.py`):**
+   - `GraphDecodeSession.step_tensor()` returns 2-D `[1, vocab_size]` logits; `generate()` called `.unsqueeze(0)` turning them into 3-D `[1, 1, vocab_size]`, crashing `do_sample=True` (`torch.multinomial`) and `repetition_penalty != 1.0`. Fixed shape handling and return-shape docstrings.
+2. **P0 — `MoE + use_canon_layers=True` CPU Crash & Silent CUDA≠CPU Mismatch (`mlp.py`, `moe.py`, `block.py`):**
+   - Routed experts receive unordered 2-D `[n_e, H]` slices where causal 1-D sequence convs are ill-defined (crashed CPU with `ValueError`, silently skipped on CUDA Triton grouped MoE with zero grad). Added `use_canon` to `SwiGLU`, disabled `canon_d` on routed experts, kept `canon_d` on `shared_expert` running on 3-D zero-masked `x * mask_3d` (no padding leakage across causal taps), threaded `past_key_values`/`layer_idx`, and bypassed the 1-tok decode fast path when `shared_expert.canon_d` is active.
+3. **P0 — Pinned Host-Buffer Async H2D DMA Race (`training/engine.py`):**
+   - Added per-slot `torch.cuda.Event` fences (`record_slot_copy` + `ev.synchronize()`) between `_FastTokenBatchIterator` and `_CUDAPrefetchIterator` so CPU cannot overwrite a recycled pinned slot while async `non_blocking=True` DMA is still reading it.
+4. **P1 — WSD Checkpoint Metadata (`training/engine.py`):**
+   - Passed `scheduler_name=cfg.scheduler` to both periodic and final `save_training_checkpoint` calls (WSD runs previously wrote `"warmup_cosine"`).
+5. **P1 — Silent Gradient Drop in `GQA.forward` (`model/attention.py`):**
+   - Guarded `write_only` + `triton_decode_attention` with `and not torch.is_grad_enabled()`.
+6. **P1 — Silent Canon Weight Drop in `elastic.slice_model()` (`elastic.py`):**
+   - Preserved `canon_a`, `canon_c`, and neuron-sliced gate+up `canon_d` weights.
+7. **P1 — Validation & Edge-Case Hardening (`engine.py`, `cache.py`, `speculative.py`):**
+   - Prevented silent `val_loss=0.0000` when `len(val_data) < batch_size`; guarded `grad_norm_ema` with `if is_finite:`; added `layer_idx`/layer-type/shape checks to `HybridCache`; added `temperature`/`top_k`/`top_p` validation in `generate_speculative`.
+
+### Verified Triton Kernel Tile Improvements (RTX 4060 Laptop 8 GB)
+- **Fused MoE `bwd_dw + MiniAdamW` (`neuratal/kernels/moe_grouped.py`):**
+  - Upgraded `_grouped_gemm_bwd_dw_fused_mini_adamw_kernel` from `(BM=32, BN=32, ns=2)` → `(BM=64, BN=64 [32 if N_out%64!=0], ns=3 if bk_opt>=128 else 2)`.
+  - Micro-bench: won/tied **12/12** shape×BK configs (`1.12×–1.37×`).
+  - Fused kernel time (`MoE 280M`): `13.689 → 10.874 ms` (**`-20.6%`**).
+  - End-to-end **`MoE 280M` (`FP8 + MiniAdamW in_bwd`, `B=8, T=512`)**: `80.1 ms (51,166 tok/s)` → **`63.3 ms (64,753 tok/s)` (`1.265×` / `+26.6%`)**.
+- **Factorized Cut Cross-Entropy (`neuratal/kernels/fused_linear_ce.py`):**
+  - Tuned `fwd` (`64×128`), `bwd_de` (`64×128 ns=2`, **`-11.2%`** at `N=4096, F=64`), and `bwd_dx` (`64×128` for `N <= 4096`).
+  - End-to-end **`Dense 141M` (`T=2048, FP8, MiniAdamW`)**: `172.4 → 154.4 ms` (`35,644 → 39,796 tok/s`, **`+11.7%`**).
+  - **Self-review catch & revert:** `_cce_bwd_dx_kernel` with `(BM=64, BV=128, pref_sv=4)` regressed **`+7.0%`** at `N=6144, F=64` (`7.99 → 8.55 ms`); restored `(BM=128, BV=64, pref_sv=8)` for `BK <= 64 and N > 4096`.
+- **Post-fix CUDA-Graph Decode Verification (BF16, RTX 4060 Laptop 8 GB):**
+  - `MoE 280M BF16`: **`1,461.5 tok/s`** (`4.35×` vs eager `289.2`)
+  - `Dense 75M BF16`: **`1,131.9 tok/s`** (`3.86×` vs eager `284.5`)
+  - `Dense 141M +G1QKV BF16`: **`671.7–708.1 tok/s`** (`7.48×` vs eager `94.7`)
+- **Full Test Suite:** **`580 passed, 3 skipped, 0 failed`**.

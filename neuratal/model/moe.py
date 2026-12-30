@@ -140,8 +140,10 @@ class MoEFFN(nn.Module):
         self._w_ptrs_cache: dict[tuple, torch.Tensor] = {}
         self._ones_scalar_cache: dict[torch.device, torch.Tensor] = {}
         self._weight_lists_cache: Optional[tuple[int, int, int, list[torch.Tensor], list[torch.Tensor], bool]] = None
+        # Routed experts operate on unordered 2-D token slices, not causal sequences,
+        # so Canon-D is enabled only on the sequence-ordered shared expert (when active).
         self.experts = nn.ModuleList(
-            SwiGLU(config, intermediate_size=self.expert_hidden_dim)
+            SwiGLU(config, intermediate_size=self.expert_hidden_dim, use_canon=False)
             for _ in range(self.num_experts)
         )
         self.shared_expert = (
@@ -168,6 +170,8 @@ class MoEFFN(nn.Module):
         compute_aux: bool = True,
         token_mask: Optional[torch.Tensor] = None,
         need_stats: bool = True,
+        past_key_values=None,
+        layer_idx: Optional[int] = None,
     ) -> tuple[torch.Tensor, Optional[MoEStats]]:
         """Apply routed experts.
 
@@ -204,12 +208,24 @@ class MoEFFN(nn.Module):
         routed_out, stats = self._forward_tokens(routed, compute_aux=compute_aux, need_stats=need_stats)
 
         if valid_index is None:
-            out = routed_out
+            out = routed_out.reshape(batch, seq, hidden)
+            if self.shared_expert is not None:
+                out = out + self.shared_expert(x, past_key_values=past_key_values, layer_idx=layer_idx)
         else:
             # index_copy (out-of-place) keeps autograd well-defined and leaves
             # masked positions at exactly zero.
             out = flat.new_zeros((flat.size(0), hidden)).index_copy(0, valid_index, routed_out)
-        return out.reshape(batch, seq, hidden), stats
+            out = out.reshape(batch, seq, hidden)
+            if self.shared_expert is not None:
+                mask_3d = token_mask.view(batch, seq, 1).to(x.dtype)
+                # Zero masked tokens before shared_expert so causal Canon-D taps
+                # cannot leak padding values into subsequent valid positions.
+                shared_in = x * mask_3d
+                shared_out = self.shared_expert(
+                    shared_in, past_key_values=past_key_values, layer_idx=layer_idx
+                )
+                out = out + shared_out * mask_3d
+        return out, stats
 
     def _get_weight_ptrs(self, tag: str, weights: list[torch.Tensor]) -> torch.Tensor:
         ptrs_tuple = tuple(w.data_ptr() for w in weights)
@@ -264,8 +280,6 @@ class MoEFFN(nn.Module):
             is_int8=is_int8, w_code=w_code,
             gu_scale_ptrs=gu_sptrs, dn_scale_ptrs=dn_sptrs,
         )
-        if self.shared_expert is not None:
-            out = out + self.shared_expert(x_2d)
         return out
 
     def forward_decode_1tok(self, x: torch.Tensor) -> torch.Tensor:
@@ -288,6 +302,8 @@ class MoEFFN(nn.Module):
                 router_scale=rs,
             )
             out = self._run_triton_decode_1tok(x_2d, topk_idx, topk_w, E_eff)
+            if self.shared_expert is not None:
+                out = out + self.shared_expert(x_2d)
             return out.reshape(1, 1, self.hidden_size)
         router_w = self.router.weight[:E_eff].float() if E_eff < self.num_experts else self.router.weight.float()
         logits = F.linear(x_2d.float(), router_w)
@@ -300,6 +316,8 @@ class MoEFFN(nn.Module):
             topk_weights, topk_indices = torch.topk(probs, k_eff, dim=-1)
         topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
         out = self._run_triton_decode_1tok(x_2d, topk_indices[0], topk_weights[0], E_eff)
+        if self.shared_expert is not None:
+            out = out + self.shared_expert(x_2d)
         return out.reshape(1, 1, self.hidden_size)
 
     # ------------------------------------------------------------------
@@ -356,8 +374,6 @@ class MoEFFN(nn.Module):
                 for k_i, e_idx in enumerate(idx_list):
                     e_out = self.experts[e_idx](x) * w_row[k_i].to(x.dtype)
                     out = e_out if out is None else (out + e_out)
-                if self.shared_expert is not None:
-                    out = out + self.shared_expert(x)
 
             if not need_stats and not compute_aux and not (self.training and self.expert_bias is not None):
                 return out, None
@@ -618,9 +634,6 @@ class MoEFFN(nn.Module):
                 contrib = torch.cat(contrib_pieces, dim=0)
                 scatter = sorted_tokens if keep is None else torch.cat(kept_token_pieces, dim=0)
                 out = out.index_add(0, scatter, contrib)
-
-        if self.shared_expert is not None:
-            out = out + self.shared_expert(x)
 
         if not need_stats and not compute_aux:
             return out, None

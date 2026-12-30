@@ -533,7 +533,9 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
             BK = max(16, triton.next_power_of_2(F_dim))
             even_k = F_dim == BK
             if BK <= 32 and N >= 128:
-                BM, BV, pref_sv, fwd_stages = 128, 64, 8, 3
+                BM, BV, pref_sv, fwd_stages = 64, 128, 4, 3
+            elif BK <= 64 and N >= 128:
+                BM, BV, pref_sv, fwd_stages = 64, 128, 2, 3
             elif BK <= 64:
                 BM, BV, pref_sv, fwd_stages = 64, 64, 4, 3
             else:
@@ -662,8 +664,10 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
         if needs_h or needs_op:
             if BK <= 32 and N >= 64:
                 BM_dx, BV_dx, pref_sv, stages_dx = 64, 128, 4, 3
-            elif BK <= 64 and N >= 128:
+            elif BK <= 64 and N > 4096:
                 BM_dx, BV_dx, pref_sv, stages_dx = 128, 64, 8, 3
+            elif BK <= 64 and N >= 128:
+                BM_dx, BV_dx, pref_sv, stages_dx = 64, 128, 4, 3
             elif BK <= 64:
                 BM_dx, BV_dx, pref_sv, stages_dx = 64, 64, 4, 3
             else:
@@ -714,7 +718,7 @@ class _TritonCutCrossEntropyFn(torch.autograd.Function):
 
         if needs_emb:
             if BK <= 64 and N >= 128:
-                BM_de, BV_de, stages_de = 128, 64, 3
+                BM_de, BV_de, stages_de = 64, 128, 2
             elif BK <= 64:
                 BM_de, BV_de, stages_de = 64, 64, 3
             else:

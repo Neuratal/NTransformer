@@ -58,7 +58,7 @@ def __getattr__(name: str):
 def __dir__() -> list[str]:
     return sorted(set(globals()) | _PRESET_EXPORTS)
 
-__version__ = "2.2.1"
+__version__ = "2.2.2"
 
 __all__ = [
     "NeuratalConfig",

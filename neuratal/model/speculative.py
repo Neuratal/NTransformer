@@ -87,6 +87,13 @@ def generate_speculative(
         raise ValueError(f"num_speculative_tokens must be >= 1, got {num_speculative_tokens}")
     if draft_model is None and draft_slice is None:
         raise ValueError("provide either draft_slice or draft_model")
+    if do_sample:
+        if not isinstance(temperature, (int, float)) or isinstance(temperature, bool) or temperature <= 0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
+        if top_k is not None and (not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1):
+            raise ValueError(f"top_k must be an integer >= 1 when set, got {top_k}")
+        if top_p is not None and (not isinstance(top_p, (int, float)) or isinstance(top_p, bool) or not (0.0 < float(top_p) <= 1.0)):
+            raise ValueError(f"top_p must be in (0, 1] when set, got {top_p}")
 
     cfg = model.config
     if eos_token_id is None:

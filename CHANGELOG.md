@@ -1,5 +1,71 @@
 # Changelog — NTransformer
 
+## [2.2.2] — 2026-12-30
+
+Hardening & kernel tile-tuning release following a full top-to-bottom autonomous
+correctness audit and profiler pass on top of `v2.2.1` (`9f051c1`). Full logs and
+measurements: [`OPTIMIZATION_LOG.md`](OPTIMIZATION_LOG.md).
+
+### Fixed
+- **P0 — CUDA-graph `generate()` crash with sampling or repetition penalty**
+  (`neuratal/model/generation.py`, `neuratal/model/graph_decode.py`):
+  `step_tensor()` already returns 2-D `[1, vocab_size]` logits; an extra
+  `.unsqueeze(0)` made them 3-D `[1, 1, vocab_size]`, crashing `do_sample=True`
+  (`torch.multinomial` expects `<= 2-D`) and `repetition_penalty != 1.0`.
+  Removed the extra unsqueeze and corrected `GraphDecodeSession` return-shape docstrings.
+- **P0 — `MoE + use_canon_layers=True` CPU crash & silent CUDA≠CPU divergence**
+  (`neuratal/model/mlp.py`, `neuratal/model/moe.py`, `neuratal/model/block.py`):
+  routed experts receive unordered 2-D `[n_e, H]` slices where causal 1-D sequence
+  convolutions are ill-defined — crashing CPU with `ValueError` while CUDA Triton
+  grouped MoE silently skipped `canon_d` with zero gradients. Added `use_canon` to
+  `SwiGLU.__init__`, disabled `canon_d` on routed experts, kept `canon_d` on
+  `shared_expert` running on 3-D zero-masked inputs (`x * mask_3d`) so padding
+  cannot leak across causal taps, threaded `past_key_values`/`layer_idx`, and
+  bypassed the 1-token decode fast path when `shared_expert.canon_d` is active.
+- **P0 — Pinned host-buffer DMA race in `_CUDAPrefetchIterator`**
+  (`neuratal/training/engine.py`): added per-slot `torch.cuda.Event`
+  synchronization (`record_slot_copy` + `ev.synchronize()`) between
+  `_FastTokenBatchIterator` and `_CUDAPrefetchIterator` so CPU cannot overwrite
+  a recycled pinned host buffer while an async `non_blocking=True` H2D DMA copy
+  is still reading it.
+- **P1 — WSD checkpoints misrecording scheduler as `"warmup_cosine"`**
+  (`neuratal/training/engine.py`): passed `scheduler_name=cfg.scheduler` to both
+  periodic and final `save_training_checkpoint` calls.
+- **P1 — Silent gradient drop in `GQA.forward` under `eval()` + `grad_enabled`**
+  (`neuratal/model/attention.py`): gated the `write_only` + `triton_decode_attention`
+  inference fast path with `and not torch.is_grad_enabled()`.
+- **P1 — Silent Canon weight drop in `elastic.slice_model()`**
+  (`neuratal/elastic.py`): preserved `canon_a`, `canon_c`, and neuron-sliced
+  gate+up `canon_d` weights when slicing models.
+- **P1 — Validation & edge-case hardening**
+  (`neuratal/training/engine.py`, `neuratal/model/cache.py`, `neuratal/model/speculative.py`):
+  prevented silent `val_loss=0.0000` when `len(val_data) < batch_size`, guarded
+  `grad_norm_ema` updates with `if is_finite:`, added `layer_idx`/layer-type/shape
+  validation to `HybridCache`, and validated `temperature`/`top_k`/`top_p` in
+  `generate_speculative(..., do_sample=True)`.
+
+### Performance
+- **Fused MoE `bwd_dw + MiniAdamW` `64×64` tile upgrade** (`neuratal/kernels/moe_grouped.py`):
+  upgraded `_grouped_gemm_bwd_dw_fused_mini_adamw_kernel` from `(BM=32, BN=32, ns=2)`
+  to `(BM=64, BN=64 [32 when N_out % 64 != 0], ns=3 if bk_opt >= 128 else 2)`:
+  won/tied **12/12** shape×BK micro-benchmarks (`1.12×–1.37×`), cut fused kernel time
+  by **`-20.6%`** (`13.689 → 10.874 ms`), and sped up **`MoE 280M` (`FP8 + MiniAdamW in_bwd`)**
+  end-to-end from `80.1 ms (51,166 tok/s)` → **`63.3 ms (64,753 tok/s)` (`1.265×` / `+26.6%`)**.
+- **Factorized Cut Cross-Entropy tile tuning** (`neuratal/kernels/fused_linear_ce.py`):
+  switched `fwd` to `64×128`, `bwd_de` to `64×128 ns=2` (`-11.2%` at `N=4096, F=64`),
+  and `bwd_dx` to `64×128` for `N <= 4096` (keeping `128×64 pref_sv=8` for `N > 4096`
+  after self-review caught a `+7.0%` regression at `N=6144`). Sped up
+  **`Dense 141M` (`T=2048, FP8, MiniAdamW`)** from `172.4 → 154.4 ms`
+  (`35,644 → 39,796 tok/s`, **`+11.7%`**).
+
+### Verified
+- **New Regression Suite:** `tests/test_sprint_regressions.py` covering every fixed bug.
+- **CUDA-Graph Decode (post-fix, RTX 4060 Laptop 8 GB):**
+  `MoE 280M BF16` **`1,461.5 tok/s`** (`4.35×` vs eager),
+  `Dense 75M BF16` **`1,131.9 tok/s`** (`3.86×` vs eager),
+  `Dense 141M +G1QKV BF16` **`671.7–708.1 tok/s`** (`7.48×` vs eager).
+- **Full Test Suite:** **`580 passed, 3 skipped, 0 failed`**.
+
 ## [2.2.1] — 2026-12-28
 
 Public **v2.2.1** release landing three consecutive engineering campaigns

@@ -350,6 +350,10 @@ def _copy_swiglu_sliced(src_mlp, dst_mlp, keep_indices: torch.Tensor) -> None:
     w_up_s = w_gu[I_src:].index_select(0, idx)
     dst_mlp.gate_up_proj.weight.data.copy_(torch.cat([w_gate_s, w_up_s], dim=0))
     dst_mlp.down_proj.weight.data.copy_(src_mlp.down_proj.weight.data[:, idx])
+    if getattr(dst_mlp, "canon_d", None) is not None and getattr(src_mlp, "canon_d", None) is not None:
+        w_cd = src_mlp.canon_d.weight.data
+        cd_idx = torch.cat([idx, idx + I_src], dim=0)
+        dst_mlp.canon_d.weight.data.copy_(w_cd.index_select(0, cd_idx))
 
 
 @torch.no_grad()
@@ -442,6 +446,10 @@ def slice_model(
         dst_l = sub.layers[new_idx]
         dst_l.attention_norm.weight.data.copy_(src_l.attention_norm.weight.data)
         dst_l.mlp_norm.weight.data.copy_(src_l.mlp_norm.weight.data)
+        if getattr(dst_l, "canon_a", None) is not None and getattr(src_l, "canon_a", None) is not None:
+            dst_l.canon_a.weight.data.copy_(src_l.canon_a.weight.data)
+        if getattr(dst_l, "canon_c", None) is not None and getattr(src_l, "canon_c", None) is not None:
+            dst_l.canon_c.weight.data.copy_(src_l.canon_c.weight.data)
         if dst_l.mhc_attn is not None and src_l.mhc_attn is not None:
             dst_l.mhc_attn.load_state_dict(src_l.mhc_attn.state_dict())
             dst_l.mhc_mlp.load_state_dict(src_l.mhc_mlp.state_dict())

@@ -1102,8 +1102,9 @@ class _TritonGroupedLinearFn(torch.autograd.Function):
                     beta1, beta2, omb1, omb2, wd_mult, step_size, inv_sqrt_bc2, eps, g_scale,
                     norm_sq_buf, bk_opt,
                 ) = fused_pack
-                bn_f = 32
-                bm_f = 32
+                bn_f = 64 if (N_out % 64 == 0) else 32
+                bm_f = 64
+                ns_f = 3 if bk_opt >= 128 else 2
                 track_n = norm_sq_buf is not None
                 nsq_ptr = norm_sq_buf if track_n else ms_ptrs
                 _grouped_gemm_bwd_dw_fused_mini_adamw_kernel[(triton.cdiv(N_out, bn_f), K_in // bk_opt, E)](
@@ -1117,7 +1118,7 @@ class _TritonGroupedLinearFn(torch.autograd.Function):
                     W_CODE=w_code,
                     TRACK_NORM=track_n,
                     num_warps=4,
-                    num_stages=2,
+                    num_stages=ns_f,
                 )
                 fused_opt._in_bwd_stepped = True
                 return (dx, None, None) + (None,) * E

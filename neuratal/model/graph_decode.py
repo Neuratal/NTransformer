@@ -297,7 +297,7 @@ class GraphDecodeSession:
         return self._prefill_logits
 
     def step(self, token_id: int) -> torch.Tensor:
-        """Decode one token; returns its fp32 logits [vocab_size]."""
+        """Decode one token; returns its fp32 logits [1, vocab_size]."""
         self._static_ids[0, 0] = token_id
         self._static_pos.fill_(self.length)
         with torch.inference_mode():
@@ -306,7 +306,7 @@ class GraphDecodeSession:
         return self._static_logits
 
     def step_tensor(self, token_tensor: torch.Tensor) -> torch.Tensor:
-        """Zero-sync decode from a 0-D or 1-element CUDA tensor."""
+        """Zero-sync decode from a 0-D or 1-element CUDA tensor; returns [1, vocab_size] fp32 logits."""
         self._static_ids.view(-1).copy_(token_tensor.view(-1))
         self._static_pos.fill_(self.length)
         with torch.inference_mode():

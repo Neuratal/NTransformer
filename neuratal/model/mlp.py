@@ -26,7 +26,13 @@ from neuratal.kernels.swiglu import triton_swiglu
 
 
 class SwiGLU(nn.Module):
-    def __init__(self, config: NeuratalConfig, intermediate_size: int | None = None):
+    def __init__(
+        self,
+        config: NeuratalConfig,
+        intermediate_size: int | None = None,
+        *,
+        use_canon: bool | None = None,
+    ):
         super().__init__()
         self.hidden_size = config.hidden_size
         self.intermediate_size = (
@@ -38,9 +44,10 @@ class SwiGLU(nn.Module):
         # (weight rows = cat([W_gate, W_up], dim=0)). Split after projection.
         self.gate_up_proj = nn.Linear(self.hidden_size, 2 * self.intermediate_size, bias=False)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
+        enable_canon = config.use_canon_layers if use_canon is None else bool(use_canon)
         self.canon_d = (
             CanonLayer(2 * self.intermediate_size, kernel_size=config.canon_kernel_size)
-            if config.use_canon_layers
+            if enable_canon
             else None
         )
         self._slice_intermediate: int | None = None

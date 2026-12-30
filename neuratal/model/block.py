@@ -134,6 +134,10 @@ class NeuratalBlock(nn.Module):
                 and mlp_normed.size(0) == 1
                 and mlp_normed.size(1) == 1
                 and self.mlp._can_use_triton_decode_1tok(mlp_normed)
+                and (
+                    self.mlp.shared_expert is None
+                    or getattr(self.mlp.shared_expert, "canon_d", None) is None
+                )
             ):
                 mlp_out = self.mlp.forward_decode_1tok(mlp_normed)
             else:
@@ -142,6 +146,8 @@ class NeuratalBlock(nn.Module):
                     compute_aux=return_aux,
                     token_mask=token_mask,
                     need_stats=return_aux,
+                    past_key_values=past_key_values,
+                    layer_idx=self.layer_idx,
                 )
         else:
             mlp_out = self.mlp(mlp_normed, past_key_values=past_key_values, layer_idx=self.layer_idx)

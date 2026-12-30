@@ -138,6 +138,10 @@ class _FastTokenBatchIterator:
             torch.empty((batch_size, self.seq_len + 1), dtype=torch.int64, pin_memory=self.pin_memory)
             for _ in range(2)
         ]
+        # Per-slot CUDA completion events prevent CPU overwriting a pinned host
+        # buffer while an async H2D DMA copy on the prefetch stream is still reading it.
+        self._slot_events: list[Optional[torch.cuda.Event]] = [None, None]
+        self._last_slot = 0
         self._slot = 0
         self._perm: Optional[torch.Tensor] = None
         self._pos = 0
@@ -150,6 +154,14 @@ class _FastTokenBatchIterator:
             self._perm = torch.arange(self.num_seq)
         self._pos = 0
 
+    def record_slot_copy(self, stream: torch.cuda.Stream) -> None:
+        slot = self._last_slot
+        ev = self._slot_events[slot]
+        if ev is None:
+            ev = torch.cuda.Event()
+            self._slot_events[slot] = ev
+        ev.record(stream)
+
     def __iter__(self):
         return self
 
@@ -160,7 +172,12 @@ class _FastTokenBatchIterator:
                 raise StopIteration
         idx = self._perm[self._pos : self._pos + self.batch_size]
         self._pos += self.batch_size
-        buf = self._bufs[self._slot]
+        slot = self._slot
+        ev = self._slot_events[slot]
+        if ev is not None:
+            ev.synchronize()
+        buf = self._bufs[slot]
+        self._last_slot = slot
         self._slot ^= 1
         gather_idx = idx.unsqueeze(1) * self.seq_len + self._offsets
         torch.index_select(self.data, 0, gather_idx.reshape(-1), out=buf.reshape(-1))
@@ -202,6 +219,8 @@ class _CUDAPrefetchIterator:
                 k: v.to(self._device, non_blocking=True) if torch.is_tensor(v) else v
                 for k, v in b.items()
             }
+            if hasattr(self._it, "record_slot_copy"):
+                self._it.record_slot_copy(self._stream)
 
     def __iter__(self):
         return self
@@ -936,7 +955,8 @@ def _run_train_loop(
                 "skipped": True,
             })
             continue
-        grad_norm_ema = gn_val if grad_norm_ema is None else (0.9 * grad_norm_ema + 0.1 * gn_val)
+        if is_finite:
+            grad_norm_ema = gn_val if grad_norm_ema is None else (0.9 * grad_norm_ema + 0.1 * gn_val)
         if cfg.fp8:
             update_fp8_scales(core)
         scheduler.step()
@@ -989,6 +1009,7 @@ def _run_train_loop(
             save_training_checkpoint(model, optimizer, scheduler, out_dir / f"ckpt-{step}",
                                      global_step=step, tokens_seen=tokens_seen,
                                      tokenizer_fingerprint=cfg.tokenizer_fingerprint,
+                                     scheduler_name=cfg.scheduler,
                                      precision=cfg.precision,
                                      grad_scaler=scaler if use_scaler else None)
 
@@ -997,7 +1018,7 @@ def _run_train_loop(
             with torch.no_grad():
                 from torch.utils.data import DataLoader as _DL
                 vdl = _DL(val_data, batch_size=cfg.batch_size, shuffle=False,
-                          collate_fn=collate, drop_last=True)
+                          collate_fn=collate, drop_last=(len(val_data) >= cfg.batch_size))
                 tot, cnt = 0.0, 0
                 for batch in vdl:
                     ids = batch["input_ids"].to(cfg.device, non_blocking=True)
@@ -1014,14 +1035,22 @@ def _run_train_loop(
                         )
                     tot += float(total_loss.item())
                     cnt += int(n_tok.item())
-                val_loss = tot / max(cnt, 1)
-                history.append({"step": step, "val_loss": val_loss})
-                print(f"[step {step}] val_loss={val_loss:.4f}")
+                if cnt > 0:
+                    val_loss = tot / cnt
+                    history.append({"step": step, "val_loss": val_loss})
+                    print(f"[step {step}] val_loss={val_loss:.4f}")
+                else:
+                    warnings.warn(
+                        f"validation skipped at step {step}: zero supervised tokens evaluated",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
     if is_main and cfg.save_final_checkpoint:
         save_training_checkpoint(model, optimizer, scheduler, out_dir / "ckpt-final",
                                  global_step=global_step, tokens_seen=tokens_seen,
                                  tokenizer_fingerprint=cfg.tokenizer_fingerprint,
+                                 scheduler_name=cfg.scheduler,
                                  precision=cfg.precision,
                                  grad_scaler=scaler if use_scaler else None)
         print(f"[engine] final checkpoint saved to {out_dir / 'ckpt-final'}", flush=True)

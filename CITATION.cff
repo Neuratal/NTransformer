@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use NTransformer in your research or engineering, please cite it as follows (update the release tag/DOI as applicable)."
 title: "NTransformer (Neuratal Transformer)"
-version: "1.4.0"
+version: "2.2.2"
 type: software
 authors:
   - name: Neuratal
@@ -9,7 +9,7 @@ authors:
 repository-code: https://github.com/Neuratal/NTransformer
 url: https://github.com/Neuratal/NTransformer
 license: Apache-2.0
-date-released: 2026-11-19
+date-released: 2026-12-30
 keywords:
   - transformer
   - pytorch

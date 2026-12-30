@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "neuratal-transformer"
-version = "2.2.1"
-description = "Neuratal NTransformer v2.2.1: ultra-fast PyTorch + Triton LLM training & decode engine with native Ada/Hopper FP8 E4M3 + FP8SwiGLU, custom MiniAdamW (266.5 GB/s), BF16 Muon PE(4), Cut-CE, Coarse/Grouped-GEMM MoE, G1 Gated Attention, Canon, and Gated DeltaNet — verified on 8 GB VRAM."
+version = "2.2.2"
+description = "Neuratal NTransformer v2.2.2: ultra-fast, hardened PyTorch + Triton LLM training & decode engine with native Ada/Hopper FP8 E4M3 + FP8SwiGLU, custom MiniAdamW (266.5 GB/s), 64x64 fused MoE bwd_dw+MiniAdamW (+26.6% E2E), BF16 Muon PE(4), Cut-CE, G1 Gated Attention, Canon, and Gated DeltaNet — verified on 8 GB VRAM."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
